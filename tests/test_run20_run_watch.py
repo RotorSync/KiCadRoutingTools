@@ -375,6 +375,14 @@ _TOOL_AGNOSTIC = {'--accept-residue', '--accept-unclosed',
 #: a restored driver goes back under the ordinary check.
 _REPLAY_ONLY = {'--waive'}
 _retired = set(RW.DRIVERS)
+
+
+def _scope_tools(flag):
+    """The tools a cheat-flag row is scoped to (empty when unscoped)."""
+    for _l, _f, _w, _t in RW.CHEAT_FLAGS:
+        if _f == flag:
+            return _t or ()
+    return ()
 _dead_entries = []
 _replay_seen = set()
 for _lab, _flag, _why, _tools in RW.CHEAT_FLAGS:
@@ -393,8 +401,17 @@ for _lab, _flag, _why, _tools in RW.CHEAT_FLAGS:
                              % (_flag, list(_tools)[:4]))
 check('every scoped cheat flag is declared by a tool in its own scope',
       not _dead_entries, '; '.join(_dead_entries))
-check('...and every replay-only exemption is still used (it cannot go stale)',
-      _replay_seen == _REPLAY_ONLY, str(sorted(_REPLAY_ONLY - _replay_seen)))
+# The exemption is CONDITIONAL on the drivers being absent, so it is not a
+# staleness list: when the plan-pcb-placement skills are restored (they are
+# local-only content, and the rebase brought them back) the exemption stops
+# applying and --waive must be declared by the restored driver instead --
+# which the check above then enforces. What must hold is that the exemption
+# is never SILENTLY unused: either it applied, or the flag is declared.
+_replay_unused = sorted(_REPLAY_ONLY - _replay_seen)
+check('...and every replay-only exemption is either used or superseded',
+      all(any(_declares(_t, _f) for _t in _scope_tools(_f))
+          for _f in _replay_unused),
+      'exempt but neither applied nor declared: %s' % (_replay_unused,))
 check('...and the table is not empty (else the check is vacuous)',
       len(RW.CHEAT_FLAGS) >= 15, str(len(RW.CHEAT_FLAGS)))
 _scope = dict((f, t) for _l, f, _w, t in RW.CHEAT_FLAGS)

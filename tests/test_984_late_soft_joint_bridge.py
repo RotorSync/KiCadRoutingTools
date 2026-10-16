@@ -124,8 +124,11 @@ def call_sites():
     _line = _body[:_decl].rsplit("\n", 1)[-1]
     check("the ledger is declared at the function body indent",
           _line == "    ", repr(_line))
+    # The cap leg records through _report_reweld666, which takes the names as
+    # its `names` parameter (upstream's refactor of the inline block this
+    # assertion was written against).
     check("the cap leg records its nets",
-          "_oracle_nets984.update(_mvnames)" in src)
+          "_oracle_nets984.update(names)" in src)
     check("the finalize leg records its nets",
           "_oracle_nets984.update(_zna)" in src)
     check("the re-audit leg records its nets",

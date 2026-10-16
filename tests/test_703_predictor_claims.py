@@ -93,6 +93,14 @@ WINDOW = 420
 REGISTERED = {
     # The retired placement skills' sites (and the SKILL.md every other site
     # cited) left with them; docs/placement-predictors.md is the record now.
+    # The plan-pcb-placement skills were RESTORED in the rebase (they are
+    # local-only content upstream never had), so their sites are live again
+    # and must be registered or the sweep reads them as new.
+    '.claude/skills/plan-pcb-placement/SKILL.md',
+    '.claude/skills/plan-pcb-placement/scripts/placement_driver.py',
+    '.claude/skills/plan-pcb-placement-and-routing/references/evidence-map.md',
+    '.claude/skills/plan-pcb-placement-and-routing/references/verifier-prompts.md',
+    '.claude/skills/plan-pcb-placement-and-routing/scripts/loop_driver.py',
     'py_placer/placement/reconstruct.py',
     'py_placer/placement/routability.py',
     # #553's mover ranking, which quotes the legality rows in order to say

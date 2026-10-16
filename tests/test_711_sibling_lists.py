@@ -88,6 +88,12 @@ _EXEMPT = {
     # a literal, so the literal is REACHED only where the import cannot be.
     os.path.join('kicad_routing_plugin', 'placement_run.py'),
     os.path.join('kicad_routing_plugin', 'ai_gui.py'),
+    # The same try/import-then-literal shape, in two engine modules that are
+    # reached from the same plugin loader as well as the CLI. Both import
+    # copy_board.SIBLING_EXTS inside a try and fall back to the literal, so
+    # the literal is REACHED only where the import cannot be.
+    os.path.join('py_router', 'incremental_routing.py'),
+    os.path.join('py_router', 'pcb_io_utils.py'),
 }
 
 

@@ -784,3 +784,15 @@ def compute_ripped_route_costs(saved_result: dict, config: GridRouteConfig,
         via_positions.append((gx, gy))
 
     return layer_costs, via_positions
+
+def _maybe_build_attraction_field(obstacles, config):
+    """P3 (Rust 0.18.5): precompute the per-layer attraction field so the
+    hot path is an O(1) lookup. hasattr-guarded so an older .so (no method)
+    keeps the exact scan fallback."""
+    if getattr(config, 'vertical_attraction_cost', 0) and \
+            hasattr(obstacles, 'build_attraction_field'):
+        from routing_config import GridCoord
+        coord = GridCoord(config.grid_step)
+        radius = coord.to_grid_dist(config.vertical_attraction_radius)
+        bonus = config.scaled_cell_units(config.vertical_attraction_cost)
+        obstacles.build_attraction_field(radius, bonus)

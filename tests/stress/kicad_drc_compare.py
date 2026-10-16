@@ -178,8 +178,6 @@ def run_kicad_drc(board: str):
         pos = None
         copper_pos = None
         kinds = set()
-        owners = _graphic_owners(i.get("description", "")
-                                 for i in v.get("items", []))
         for item in v.get("items", []):
             d = item.get("description", "")
             # descriptions look like: "Track [/NET] on F.Cu, length ..." or
@@ -205,7 +203,12 @@ def run_kicad_drc(board: str):
                     "pos": pos or (0.0, 0.0),
                     "desc": v.get("description", ""),
                     "kinds": tuple(sorted(kinds)),
-                    "graphic_owners": owners})
+                    # #995: the footprints whose net-less GRAPHIC copper
+                    # this item names, so a part own copper against its own
+                    # pad net can be matched to check_drc accepted row.
+                    "graphic_owners": _graphic_owners(
+                        i.get("description", "")
+                        for i in v.get("items", []))})
     return out, None
 
 

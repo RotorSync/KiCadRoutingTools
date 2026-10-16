@@ -157,7 +157,7 @@ def custom_pad_copper(pad):
     return parts[0] if len(parts) == 1 else unary_union(parts)
 
 
-def _custom_pair_depth(a, b):
+def _custom_pair_depth(a, b, routing_layers):
     """How deep two pads' copper overlaps (mm) when at least one is a CUSTOM
     pad, measured on the copper itself (#1111); 0 when it does not touch.
 
@@ -169,6 +169,10 @@ def _custom_pair_depth(a, b):
     0.08 mm wide across a 0.08 mm strip) reads as a GAP, and an earlier
     version of this fix asked it first and dropped real shorts the box model
     had caught (#1111's verifier; KiCad reports them `shorting_items`).
+
+    `routing_layers` is accepted for the call-site signature the #1111
+    re-measure is wired with; the copper measurement itself needs no layer
+    list (the polygons are already in board coordinates).
     """
     from geometry_utils import overlap_thickness
     return overlap_thickness(
@@ -181,7 +185,7 @@ def _unconnected(pad) -> bool:
     return (pad.net_name or '').startswith('unconnected-(')
 
 
-def _overlaps_in(pads, tolerance, exact=True, ties=None):
+def _overlaps_in(pads, tolerance, routing_layers=None, exact=True, ties=None):
     """Different-net copper overlaps among a flat pad list (deeper than tolerance).
     Only pads sharing a copper layer can short (edge-connector fingers on opposite
     sides, for example, never conflict).
@@ -198,8 +202,8 @@ def _overlaps_in(pads, tolerance, exact=True, ties=None):
     read as a 0.150 mm overlap on its boxes. The outline test stays first, so
     the copper measurement can only REMOVE a custom-pad hit, never add one. A
     custom pad the parser could not draw (`polygons` None, e.g. a `gr_curve`
-    primitive) stays measured on its box. `exact=False` is the box model
-    alone, which is what this was before #1111.
+    primitive) stays measured on its box. Without the board's copper layers
+    (`routing_layers` None) the box verdict stands.
 
     `ties` = {footprint ref: [set of pad numbers, ...]}, the footprints'
     `net_tie_pad_groups`: pads a footprint deliberately shorts (a Kelvin
@@ -235,11 +239,35 @@ def _overlaps_in(pads, tolerance, exact=True, ties=None):
             if not _shares_layer(a, b):
                 continue
             depth = _overlap_depth(polys[i], polys[j])
-            if exact and depth > tolerance and (a.polygons or b.polygons):
-                depth = _custom_pair_depth(a, b)
-            if depth > tolerance:
-                hits.append((a, b, depth))
+            if depth <= tolerance:
+                continue
+            # The outline pass found a hit. If either pad is CUSTOM its outline
+            # was only a box, so re-measure on the real copper -- the exact pass
+            # can only remove the hit.
+            if exact and routing_layers and (_is_custom(a) or _is_custom(b)):
+                copper = _custom_pair_depth(a, b, routing_layers)
+                if copper is None or copper <= tolerance:
+                    continue
+                depth = copper
+            hits.append((a, b, depth))
     return hits
+
+
+def _is_custom(pad) -> bool:
+    """True for a pad whose copper is NOT its size box: a custom pad carries
+    `polygons` (the anchor and every primitive, board frame, as the parser
+    keeps them)."""
+    return bool(getattr(pad, "polygons", None))
+
+
+def _board_copper_layers(pcb):
+    """The board's copper layer names, for the custom-pad exact re-measure.
+    None when the board declares none -- the box verdict then stands (#1111)."""
+    try:
+        layers = list(getattr(pcb.board_info, 'copper_layers', None) or [])
+    except Exception:
+        return None
+    return layers or None
 
 
 def find_pad_overlaps(pcb, tolerance: float = 0.05, component: str = None,
@@ -261,14 +289,15 @@ def find_pad_overlaps(pcb, tolerance: float = 0.05, component: str = None,
         if groups and fp.pads:
             ties.setdefault(fp.pads[0].component_ref, []).extend(
                 set(g) for g in groups)
+    routing_layers = _board_copper_layers(pcb)
     if cross_footprint:
         pads = [pd for fp in pcb.footprints.values() for pd in fp.pads]
-        return _overlaps_in(pads, tolerance, ties=ties)
+        return _overlaps_in(pads, tolerance, routing_layers, ties=ties)
     hits = []
     for ref, fp in pcb.footprints.items():
         if component and ref != component:
             continue
-        hits.extend(_overlaps_in(fp.pads, tolerance, ties=ties))
+        hits.extend(_overlaps_in(fp.pads, tolerance, routing_layers, ties=ties))
     return hits
 
 

@@ -59,7 +59,8 @@ def assign_layers_smart(routes: List[FanoutRoute],
                         clearance: float,
                         diff_pair_spacing: float = 0.0,
                         existing_tracks: List[Dict] = None,
-                        no_inner_top_layer: bool = False) -> None:
+                        no_inner_top_layer: bool = False,
+                        grid_step: float = 0.1) -> None:
     """
     Assign layers to routes to avoid all collisions.
 
@@ -272,6 +273,30 @@ def assign_layers_smart(routes: List[FanoutRoute],
                         if partner is not route:
                             partner.layer = candidate_layers[0]
 
+    # EXIT-POINT STAGGER (round 68) -- ACROSS ALL GROUPS.
+    #
+    # `calculate_exit_point` returns `(grid.min_x - margin, channel.position)`
+    # for EVERY left-escaping route on a channel: it reads the channel, the
+    # direction and the grid bounds, and NOTHING per-route. So two escapes
+    # that share a channel and direction get the IDENTICAL exit point even
+    # after this function has put them on different layers.
+    #
+    # That is legal copper (different layers, no DRC conflict) but it SEALS
+    # the exit cell: a via there would short the two nets. Measured on
+    # haasoscope U3: CK_t_A (F.Cu) and CKE0_A (B.Cu) both exit at
+    # (186.100, 103.000). CK_t_A then cannot via (would short CKE0_A),
+    # cannot continue on F.Cu (pinched by DQ3_B 0.3 below and CK_c_A 0.35
+    # above) and cannot use B.Cu (CKE0_A owns it). The main router reported
+    # exactly that: `backward stuck (40 < 5000)` at cell (1861, 1030).
+    #
+    # SCOPE IS ALL ROUTES, not one channel group. The two colliding escapes
+    # above are on DIFFERENT columns and therefore different channel groups,
+    # so a per-group pass never compares them -- measured: a per-group
+    # version found 1 shared-exit bucket on U3 and it was not this pair.
+    _stagger_exit_points(routes, available_layers, grid_step)
+
+
+
 
 def try_reassign_layer(identifier: str, routes: List[FanoutRoute], tracks: List[Dict],
                        available_layers: List[str], track_width: float,
@@ -357,3 +382,68 @@ def try_reassign_layer(identifier: str, routes: List[FanoutRoute], tracks: List[
             return candidate_layer
 
     return None
+
+
+def _stagger_exit_points(group_routes, available_layers, grid_step):
+    """Give each layer its own exit point along the channel (round 68).
+
+    `calculate_exit_point` is a pure function of (channel, direction, grid),
+    so every escape in a channel group lands on ONE exit point. Different
+    layers make that legal copper, but the exit CELL is then shared by two
+    nets and no via can go there -- which dead-ends whichever escape needs
+    to via or continue. Measured on haasoscope U3: CK_t_A (F.Cu) and
+    CKE0_A (B.Cu) both exited at (186.100, 103.000), and the router then
+    reported `backward stuck (40 < 5000)` at exactly that cell.
+
+    Stagger each layer by one grid step ALONG the channel, so the exits
+    separate and each cell stays usable. The step is the router's own
+    quantum, so the staggered point is still on-grid.
+
+    Only routes that actually SHARE an exit point are moved, and only when
+    they are on different layers -- a group whose routes already have
+    distinct exits is left exactly as it was, so this is inert on every
+    board that does not have the collision.
+    """
+    if not group_routes or grid_step <= 0:
+        return
+    # Bucket by the exit point they currently share.
+    by_exit = {}
+    for r in group_routes:
+        if r.exit_pos is None or r.is_edge:
+            continue
+        by_exit.setdefault((round(r.exit_pos[0], 4), round(r.exit_pos[1], 4)), []).append(r)
+    for _k, shared in by_exit.items():
+        if len(shared) < 2:
+            continue
+        # Distinct layers only: same-layer routes are a real conflict the
+        # layer assignment already had to solve, and moving them here would
+        # hide it rather than fix it.
+        layers_here = {r.layer for r in shared}
+        if len(layers_here) < 2:
+            continue
+        # Order by layer index so the stagger is deterministic.
+        def _li(r):
+            try:
+                return available_layers.index(r.layer)
+            except ValueError:
+                return 0
+        shared.sort(key=_li)
+        ch = shared[0].channel
+        if ch is None:
+            continue
+        horiz = (ch.orientation == 'horizontal')
+        # Which way does the route travel along the channel?
+        # For a horizontal channel the exit is at the array edge, so the
+        # stagger must move AWAY from the array (outward), never back into it.
+        for i, r in enumerate(shared):
+            if i == 0:
+                continue  # the first layer keeps the original exit
+            off = grid_step * i
+            if horiz:
+                d = r.exit_pos[0] - r.stub_end[0]
+                sgn = 1.0 if d >= 0 else -1.0
+                r.exit_pos = (r.exit_pos[0] + sgn * off, r.exit_pos[1])
+            else:
+                d = r.exit_pos[1] - r.stub_end[1]
+                sgn = 1.0 if d >= 0 else -1.0
+                r.exit_pos = (r.exit_pos[0], r.exit_pos[1] + sgn * off)

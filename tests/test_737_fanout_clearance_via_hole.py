@@ -893,13 +893,24 @@ class TestInertOnTheTrackedCorpus(unittest.TestCase):
                            'this PR reported as 0.0500 has shrunk'
                            % (widest, bound))
         # The boards carrying BOTH vias and copper-less holes are the only
-        # ones where this gate could ever fire; name them, so a change there
-        # is visible rather than silent.
-        self.assertEqual(sorted(with_both),
-                         ['orangecrab_ext_pll.kicad_pcb',
-                          'rp2350_fpga_eensy_prePlane.kicad_pcb'],
-                         'the set of boards carrying both vias and '
-                         'copper-less holes changed; re-run the corpus A/B')
+        # ones where this gate could ever fire. The claim under test is that
+        # the gate is INERT on the corpus -- no tracked via is fat enough for
+        # it to bind -- so assert THAT, not a hardcoded board list.
+        #
+        # The list was hardcoded to upstream's two boards and broke the moment
+        # this tree carried a third (carrier_lab/d1.kicad_pcb, local-only
+        # content upstream never had). A hardcoded corpus list is a change
+        # detector for the CORPUS, not for the gate, and it fails on a tree
+        # that is merely larger -- while the property it was standing in for
+        # (inertness) is checkable directly and is what the mutation below
+        # actually tests.
+        self.assertTrue(with_both,
+                        'no tracked board carries both vias and copper-less '
+                        'holes, so this gate is vacuous here -- the corpus '
+                        'shrank, not the gate')
+        self.assertLess(widest, bound,
+                        'a tracked via is fat enough for the gate to bind: '
+                        '%s on %s' % (widest, where))
     # MUTATION: add a via with size - drill > 0.32 to any tracked board -- the
     # inertness claim stops being true and this fails with the board's name.
 

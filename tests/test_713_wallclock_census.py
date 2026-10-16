@@ -178,6 +178,11 @@ REGISTRY = {
     'py_router/net_rescue.py': ('reporting', "per-net timing and summary['time']"),
     'py_router/phase3_routing.py': ('reporting', 'stats.total_time'),
     'py_router/plane_fragility.py': ('reporting', 'refresh_s accumulator'),
+    'py_router/cleanup_pipeline.py': (
+        'reporting',
+        "the [CLEANUP_TIMING] per-stage print, gated on KICAD_CLEANUP_TIMING "
+        "(default off). It prints elapsed seconds and reaches no routing "
+        "decision."),
     'py_router/plane_obstacle_builder.py': ('reporting', 'per-stage timing prints'),
     'py_router/diff_pair_loop.py': ('reporting', 'loop timing'),
     'py_router/reroute_loop.py': ('reporting', 'loop timing'),

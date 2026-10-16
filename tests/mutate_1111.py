@@ -71,13 +71,16 @@ T1094 = _t('test_1094_rotated_courtyards.py')
 
 # (name, target, old, new, tests, expect)
 ROWS = [
+    # Re-anchored when #1111's re-measure replaced the outline-only guard
+    # with the _is_custom() one: the SAME two mutations, quoted against the
+    # code as it now stands.
     ('custom-pads-on-their-box', 'pads',
-     "            if exact and depth > tolerance and (a.polygons or b.polygons):",
+     "            if exact and routing_layers and (_is_custom(a) or _is_custom(b)):",
      "            if False:",
      (JUMPER, EMPTY, U5), 'KILLED'),
     ('every-pair-through-the-copper', 'pads',
-     "            if exact and depth > tolerance and (a.polygons or b.polygons):",
-     "            if exact and depth > tolerance:",
+     "            if exact and routing_layers and (_is_custom(a) or _is_custom(b)):",
+     "            if exact and routing_layers:",
      (UNTOUCHED,), 'KILLED'),
     ('depth-is-the-box', 'pads',
      "        _copper_geometry(a).intersection(_copper_geometry(b)))",
@@ -113,12 +116,12 @@ ROWS = [
      '        if False:',
      (FANDB,), 'KILLED'),
     ('cross-footprint-unmeasured', 'pads',
-     "        return _overlaps_in(pads, tolerance, ties=ties)",
-     "        return _overlaps_in(pads, tolerance, exact=False, ties=ties)",
+     "        return _overlaps_in(pads, tolerance, routing_layers, ties=ties)",
+     "        return _overlaps_in(pads, tolerance, routing_layers, exact=False, ties=ties)",
      (CROSS,), 'KILLED'),
     ('per-footprint-unmeasured', 'pads',
-     "        hits.extend(_overlaps_in(fp.pads, tolerance, ties=ties))",
-     "        hits.extend(_overlaps_in(fp.pads, tolerance, exact=False, ties=ties))",
+     "        hits.extend(_overlaps_in(fp.pads, tolerance, routing_layers, ties=ties))",
+     "        hits.extend(_overlaps_in(fp.pads, tolerance, routing_layers, exact=False, ties=ties))",
      (JUMPER, CLI), 'KILLED'),
     ('slivers-dropped-as-arealess', 'geom',
      "        return [geom] if geom.area > AREA_EPS_MM2 else []",
