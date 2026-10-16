@@ -629,6 +629,49 @@ def stub_track_conflict(net_id, a, b, segs, layer_idx, half_width, clearance):
                 or _pt_seg_dist(gx, gy, x1, y1, x2, y2) < lim or _pt_seg_dist(vx, vy, x1, y1, x2, y2) < lim):
             return True
     return False
+def snap_exit_xy(ax, ay, bx, by, boundary_dist, grid_step):
+    """The grid snap + boundary floor for an escape's outer free end (#302/#773).
+
+    Module-level so tests can exercise the REAL arithmetic (the closure inside
+    generate_underpad_escape has no seam).  `boundary_dist` is a callable
+    (mx, my, (ex, ey)) -> mm, matching the engine's own helper.
+
+    Snaps OUTWARD on the dominant travel axis, then -- #773 -- extends to at
+    least the boundary distance the geometry asked for.  The A* stops at the
+    first occupancy-lattice cell outside the array, and that cell is the SAME
+    for every escape leaving on one axis, so two escapes on different layers
+    end at one (x,y): legal copper, invisible to DRC and connectivity, but it
+    seals the cell (a via there would short them).  Extend-only: never pulls an
+    escape back in, so it cannot shorten a legal escape.
+    """
+    dx, dy = bx - ax, by - ay
+
+    def snap_out(v, d):
+        k = v / grid_step
+        if d > 1e-9:
+            k = math.ceil(k - 1e-9)
+        elif d < -1e-9:
+            k = math.floor(k + 1e-9)
+        else:
+            k = round(k)
+        return k * grid_step
+
+    if abs(dx) >= abs(dy):
+        gx, gy = snap_out(bx, dx), snap_out(by, 0.0)
+    else:
+        gx, gy = snap_out(bx, 0.0), snap_out(by, dy)
+    _bd = (boundary_dist(ax, ay, (1 if dx > 0 else -1, 0))
+           if abs(dx) >= abs(dy)
+           else boundary_dist(ax, ay, (0, 1 if dy > 0 else -1)))
+    if abs(dx) >= abs(dy):
+        _want = ax + (1 if dx > 0 else -1) * _bd
+        if (dx > 0 and _want > gx) or (dx < 0 and _want < gx):
+            gx = snap_out(_want, dx)
+    else:
+        _want = ay + (1 if dy > 0 else -1) * _bd
+        if (dy > 0 and _want > gy) or (dy < 0 and _want < gy):
+            gy = snap_out(_want, dy)
+    return gx, gy
 
 
 def _cyclic_gc_paused(fn):
@@ -975,25 +1018,47 @@ def generate_underpad_escape(footprint: Footprint,
     # escalation_rungs: empty under --escalation off, raised to the board's
     # own minimums under board (#857).
     floors = escalation_rungs(_copper)
-    _fit = pitch - 2 * track_width - 2 * clearance
-    if verbose and via_size > _fit + 1e-9:
-        # #1217: the fit is not clamped to anything a fab makes. Below the
-        # smallest via the ladder reaches (0.04 mm at 0.4 pitch), naming it
-        # as the fix contradicts the tool, which re-derives each via from its
-        # pad floored at that ladder.
-        _min_via = min((r.get('via_diameter') for r in floors
-                        if r.get('via_diameter')), default=None)
-        if _min_via is None:            # --escalation off: no ladder to walk
-            _min_via = fab_floor_min(_copper).get('via_diameter')
-        if _min_via is not None and _fit < _min_via - 1e-9:
-            _try = (f"No via fits: the smallest the fab ladder reaches is "
-                    f"{_min_via:g}mm. A narrower track or clearance, or a "
-                    f"via-less escape, is the lever.")
-        else:
-            _try = f"Try via <= {_fit:.2f}mm."
-        print(f"  Under-pad: WARNING via {via_size:.2f}mm is large for {pitch:.2f}mm "
-              f"pitch (track {track_width:.2f}, clearance {clearance:.2f}); "
-              f"expect drops. {_try}")
+    _via_limit = pitch - 2 * track_width - 2 * clearance
+    # #1162: ACT on the overshoot, do not merely warn about it. The caller
+    # passed a via too large for the pitch (haasoscope U1: 0.30mm against a
+    # 0.29mm limit, a 0.01mm overshoot, 10 pad edges failed). Shrink the
+    # escape via to the smallest fab-ladder rung that fits -- the SAME ladder
+    # clamp_via_to_pad uses, so the shrink is a real manufacturable rung and
+    # not an invented size. A pitch too tight for even the deepest rung keeps
+    # the via (the escape is impossible either way) and still warns.
+    if via_size > _via_limit + 1e-9:
+        _copper_n = _copper
+        _rungs = fab_floor_ladder(_copper_n)
+        _fit = None
+        for _i, _r in enumerate(_rungs):
+            _rv = _r.get("via_diameter") or 0.0
+            if _rv and _rv <= _via_limit + 1e-9:
+                _fit = (_rv, _r.get("via_drill") or via_drill, _i)
+                break
+        if _fit is not None:
+            if verbose:
+                print(f"  Under-pad: via {via_size:.2f}mm is large for {pitch:.2f}mm "
+                      f"pitch (track {track_width:.2f}, clearance {clearance:.2f}); "
+                      f"shrunk to {_fit[0]:.2f}mm (fab rung {_fit[2]}) to fit.")
+            via_size, via_drill = _fit[0], _fit[1]
+        elif verbose:
+            # #1217: the fit is not clamped to anything a fab makes. Below the
+            # smallest via the ladder reaches (0.04 mm at 0.4 pitch), naming it
+            # as the fix contradicts the tool, which re-derives each via from its
+            # pad floored at that ladder.
+            _min_via = min((r.get('via_diameter') for r in floors
+                            if r.get('via_diameter')), default=None)
+            if _min_via is None:        # --escalation off: no ladder to walk
+                _min_via = fab_floor_min(_copper).get('via_diameter')
+            if _min_via is not None and _via_limit < _min_via - 1e-9:
+                _try = (f"No via fits: the smallest the fab ladder reaches is "
+                        f"{_min_via:g}mm. A narrower track or clearance, or a "
+                        f"via-less escape, is the lever.")
+            else:
+                _try = f"Try via <= {_via_limit:.2f}mm."
+            print(f"  Under-pad: WARNING via {via_size:.2f}mm is large for {pitch:.2f}mm "
+                  f"pitch (track {track_width:.2f}, clearance {clearance:.2f}); "
+                  f"expect drops. {_try}")
 
     # An optional safety margin on top of the exact keepout. The no-corner-cutting
     # rule (in astar) already removes the diagonal clipping that used to need it,
@@ -1840,22 +1905,7 @@ def generate_underpad_escape(footprint: Footprint,
         if grid_step <= 0 or len(pts) < 2:
             return
         (ax, ay), (bx, by) = pts[-2], pts[-1]
-        dx, dy = bx - ax, by - ay
-
-        def snap_out(v, d):
-            k = v / grid_step
-            if d > 1e-9:
-                k = math.ceil(k - 1e-9)
-            elif d < -1e-9:
-                k = math.floor(k + 1e-9)
-            else:
-                k = round(k)
-            return k * grid_step
-
-        if abs(dx) >= abs(dy):
-            gx, gy = snap_out(bx, dx), snap_out(by, 0.0)
-        else:
-            gx, gy = snap_out(bx, 0.0), snap_out(by, dy)
+        gx, gy = snap_exit_xy(ax, ay, bx, by, boundary_dist, grid_step)
         if abs(gx - bx) < 1e-9 and abs(gy - by) < 1e-9:
             return
         # Append a short jog from the found end to the grid point rather than

@@ -581,3 +581,39 @@ def filter_rippable_names(names: List[str], protected: Dict[str, str],
         print(f"  {len(blocked)} PROTECTED net(s) excluded from {context} ({det})"
               f" -- {'; '.join(hints)}")
     return kept
+
+def disconnected_pair_members(pcb_data, protected: Dict[str, str]) -> List[str]:
+    """The 'diff-pair' protected nets whose pads are NOT all connected on
+    `pcb_data`'s copper (`check_net_connectivity`, the member audit's
+    checker). A net with fewer than two pads is connected by definition.
+
+    Ported from upstream 91c47555 (#1107).
+    """
+    names = [n for n, why in (protected or {}).items() if why == 'diff-pair']
+    if not names:
+        return []
+    try:
+        from check_connected import check_net_connectivity
+    except Exception:                                      # noqa: BLE001
+        return []
+    by_name = {net.name: nid for nid, net in (pcb_data.nets or {}).items()
+               if getattr(net, 'name', None)}
+    out = []
+    for name in sorted(names):
+        nid = by_name.get(name)
+        if nid is None:
+            continue
+        pads = (getattr(pcb_data, 'pads_by_net', {}) or {}).get(nid, [])
+        if len(pads) < 2:
+            continue
+        try:
+            r = check_net_connectivity(
+                nid, [s for s in pcb_data.segments if s.net_id == nid],
+                [v for v in pcb_data.vias if v.net_id == nid], pads,
+                [z for z in (getattr(pcb_data, 'zones', None) or [])
+                 if z.net_id == nid])
+        except Exception:                                  # noqa: BLE001
+            continue          # unmeasurable: keep the protection
+        if not r.get('connected'):
+            out.append(name)
+    return out

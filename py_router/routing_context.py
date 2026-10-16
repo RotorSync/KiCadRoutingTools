@@ -30,6 +30,25 @@ from net_queries import get_chip_pad_positions
 from pcb_modification import add_route_to_pcb_data
 
 
+# SI Phase 2: victim-net routing enforcement. Stamps aggressor-proximity layer
+# costs for the net being routed when it is classified VICTIM (see
+# si_enforce.py). No-op unless KICAD_SI_ENFORCE is on (default ON).
+def _stamp_si_enforcement(obstacles, pcb_data, config, net_id: int):
+    """Stamp SI aggressor-proximity costs for a victim net (inert otherwise)."""
+    if not env_knobs.SI_ENFORCE:
+        return 0
+    try:
+        from si_enforce import stamp_victim_si_field
+        n = stamp_victim_si_field(obstacles, pcb_data, config, net_id)
+        if n and env_knobs.SI_ENFORCE_DEBUG:
+            print(f"    [SI-ENFORCE] net {net_id}: stamped {n} cells")
+        return n
+    except Exception:
+        # Enforcement is a soft steering cost -- never let a classification or
+        # geometry hiccup break routing.
+        return 0
+
+
 def _add_free_via_positions(obstacles, pcb_data, net_ids: List[int], config):
     """Add through-hole pads as free via positions (zero-cost layer change).
 
@@ -308,6 +327,13 @@ def build_diff_pair_obstacles(
             single_track=not extra_clearance),
         config=config)
 
+    # SI Phase 2: victim-net enforcement (aggressor-proximity costs). Stamped
+    # AFTER merge_track_proximity_costs so the SI field is not wiped by that
+    # merge's own set_layer_proximity_batch write. Only VICTIM nets pay; the
+    # diff-pair path stamps for each half when it is a victim.
+    _stamp_si_enforcement(obstacles, pcb_data, config, p_net_id)
+    _stamp_si_enforcement(obstacles, pcb_data, config, n_net_id)
+
     # Add cross-layer track data
     add_cross_layer_tracks(obstacles, pcb_data, config, layer_map,
                            exclude_net_ids={p_net_id, n_net_id})
@@ -488,6 +514,7 @@ def build_single_ended_obstacles(
     # stub surplus, one composition pass)
     from congestion_field import congestion2_rows
     from history_congestion import add_history_source
+    from keep_away import add_keepaway_source
     from global_plan import add_plan_source
     from keep_away import add_keepaway_source
     _c2 = congestion2_rows(config, net_id, routed_net_ids)
@@ -503,6 +530,10 @@ def build_single_ended_obstacles(
     # Congestion v2 (#424): demand/capacity field, owner-exempt (no-op
     # unless KICAD_CONGESTION2_COST > 0 and the field was built).
 
+    # SI Phase 2: victim-net enforcement (aggressor-proximity costs). Stamped
+    # AFTER merge_track_proximity_costs so the SI field is not wiped by that
+    # merge's own set_layer_proximity_batch write. Only VICTIM nets pay.
+    _stamp_si_enforcement(obstacles, pcb_data, config, net_id)
 
     # Add cross-layer track data
     add_cross_layer_tracks(obstacles, pcb_data, config, layer_map,
@@ -597,6 +628,7 @@ def build_incremental_obstacles(
     # stub surplus + congestion v2, #590 history, one composition pass)
     from congestion_field import congestion2_rows
     from history_congestion import add_history_source
+    from keep_away import add_keepaway_source
     from global_plan import add_plan_source
     from keep_away import add_keepaway_source
     # Phase 3 hands this builder routed_net_ids WITH net_id in it (its main
@@ -613,6 +645,11 @@ def build_incremental_obstacles(
              **({('congestion2',): _c2} if _c2 is not None else {})}, config),
             config, net_id, routed_net_ids), config, pcb_data, net_id) or None,
         config=config)
+
+    # SI Phase 2: victim-net enforcement (aggressor-proximity costs). Stamped
+    # AFTER merge_track_proximity_costs so the SI field is not wiped by that
+    # merge's own set_layer_proximity_batch write. Only VICTIM nets pay.
+    _stamp_si_enforcement(obstacles, pcb_data, config, net_id)
 
     # Add cross-layer track data
     add_cross_layer_tracks(obstacles, pcb_data, config, layer_map,
@@ -776,6 +813,7 @@ def prepare_obstacles_inplace(
     # stub surplus, one composition pass)
     from congestion_field import congestion2_rows
     from history_congestion import add_history_source
+    from keep_away import add_keepaway_source
     from global_plan import add_plan_source
     from keep_away import add_keepaway_source
     _c2 = congestion2_rows(config, net_id, routed_net_ids)
@@ -789,6 +827,10 @@ def prepare_obstacles_inplace(
             config, net_id, routed_net_ids), config, pcb_data, net_id),
         config=config)
 
+    # SI Phase 2: victim-net enforcement (aggressor-proximity costs). Stamped
+    # AFTER merge_track_proximity_costs so the SI field is not wiped by that
+    # merge's own set_layer_proximity_batch write. Only VICTIM nets pay.
+    _stamp_si_enforcement(working_obstacles, pcb_data, config, net_id)
 
     # Add cross-layer track data
     add_cross_layer_tracks(working_obstacles, pcb_data, config, layer_map,
@@ -1005,7 +1047,6 @@ def restore_obstacles_inplace(
     if _lifted:
         for _arr in _lifted:
             working_obstacles.add_blocked_cells_batch(_arr)
-
     # #908: and the own-pad graphic lift, the same balanced way.
     _op = _lift_take(_OWNPAD_LIFTED, working_obstacles, net_id)
     if _op is not None and len(_op):

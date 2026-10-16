@@ -588,12 +588,14 @@ _POLYS_EDGE_CACHE: Dict[int, tuple] = {}
 
 
 def _polys_edge_arrays(polys):
-    # Keyed by id(), so the entry HOLDS the list (#1127): a freed list's id is
-    # reused by the next one allocated, and a vertex-COUNT fingerprint cannot
-    # tell a turned copy of a polygon from the original -- the placement gate
-    # poses short-lived pad copies, which made that reachable.
+    # The fingerprint must cover the VERTICES, not just their counts: a polygon
+    # whose vertices move while keeping the same count (a pad reshaped or
+    # reassigned in place) would otherwise be served its old outline. The
+    # entry also HOLDS the list, so a freed list's id reused by a new one
+    # cannot serve the old arrays (#5f98ef95).
     key = id(polys)
-    fp = (len(polys), tuple(len(p) for p in polys))
+    fp = (len(polys), tuple(len(p) for p in polys),
+          tuple(tuple(map(float, v)) for p in polys for v in p))
     hit = _POLYS_EDGE_CACHE.get(key)
     if hit is not None and hit[2] is polys and hit[0] == fp:
         return hit[1]
@@ -1553,6 +1555,203 @@ def graphic_item_label(seg) -> str:
         return ''
     owner = getattr(seg, 'owner_ref', '')
     return f'Polygon({owner})' if owner else 'Graphic'
+
+
+def graphic_own_pad_nets(pcb_data):
+    """`{id(graphic_segment): frozenset(net_ids)}` -- for each piece of copper
+    a FOOTPRINT draws, the nets of that same footprint's pads it touches.
+
+    #908, the obstacle side. A footprint's own copper is net-0 foreign copper
+    to every net, so stamping it whole would SEAL the pad it was drawn around:
+    esp_prog's U2 tab notches around pad 2 (`Net-(C1-Pad1)`), whose west edge
+    is coincident with the poly's, and the router could no longer reach it --
+    the failure mode of sibling #907, manufactured by the fix for #908.
+
+    Deliberately PER SEGMENT and OWN FOOTPRINT ONLY, not per cluster. The
+    whole-cluster answer (`graphic_effective_nets`) is what the CHECKER uses
+    and it is much wider: watchy's twelve antenna polys are one connected
+    cluster touching both the feed pad and a GND pad, so a cluster-wide lift
+    would let a GND route cross the entire antenna -- graded clean by that
+    same reasoning, and a destroyed part. Lifting only the edges that actually
+    touch the pad opens the pocket and leaves the rest of the shape blocking:
+    on esp_prog **5 of the 8 tab edges lift** (the three around pad 2's notch
+    plus the two diagonals whose inner corner also lands within a half-width
+    of the pad), and the 3 outer tab edges keep blocking. On watchy 6 of 48.
+
+    Subset chain, asserted in tests/test_908_own_pad_lift.py:
+        own-pad  subset-of  effective(include_mutable=False)
+                 subset-of  effective(include_mutable=True)   [the checker]
+    so the generator can never permit copper the checker will flag.
+
+    Endpoint distance, matching `graphic_effective_nets`' own pad arm -- the
+    two must not disagree about what "touches" means, and erring narrow lifts
+    less, which is the safe direction for a generator.
+    """
+    out = {}
+    fps = getattr(pcb_data, 'footprints', None) or {}
+    for g in pcb_data.segments:
+        if not getattr(g, 'graphic', False):
+            continue
+        owner = getattr(g, 'owner_ref', '')
+        fp = fps.get(owner) if owner else None
+        if fp is None:
+            continue
+        hw = g.width / 2.0
+        nets = set()
+        for pd in fp.pads:
+            if not pd.net_id:
+                continue
+            lys = pd.layers or []
+            if g.layer not in lys and '*.Cu' not in lys:
+                continue
+            if min(point_to_pad_distance(g.start_x, g.start_y, pd),
+                   point_to_pad_distance(g.end_x, g.end_y, pd)) <= hw + 1e-6:
+                nets.add(pd.net_id)
+        # A segment bridging pads of TWO DIFFERENT nets is lifted for BOTH
+        # unless a declared tie says the short is intended -- and then each net
+        # routes INTO it and they meet inside net-less copper, which KiCad
+        # grades as `shorting_items`. Measured on a20_can: the `3.3V/5.0V1`
+        # solder jumper (SJ_2_SMALL_12_TIED, `net_tie_groups == []` -- the NAME
+        # says tied, the footprint DECLARES nothing) draws one F.Cu segment
+        # from pad 1 `+5V` to pad 2 `Net-(3.3V/5.0V1-Pad2)`; both nets were
+        # routed into it and KiCad reported two new shorting_items. A DECLARED
+        # tie is the case KiCad itself exempts, so it still lifts; anything
+        # else stays blocking, which is also the only answer that keeps this
+        # generator no more permissive than the checker.
+        tie = _net_tie_group_nets(fp, nets)
+        if len(nets) > 1 and not (tie and nets <= tie):
+            continue
+        nets |= tie
+        if nets:
+            out[id(g)] = frozenset(nets)
+    return out
+
+
+def _net_tie_group_nets(fp, touched):
+    """The tie-group nets to add for one piece of a NET TIE's own copper.
+
+    A footprint declaring `(net_tie_pad_groups ...)` shorts those pads THROUGH
+    ITS OWN COPPER -- that copper is the intended conductor between them, not
+    foreign copper that happens to be nearby. The per-pad rule above cannot see
+    that: it lifts each edge only for the pad it physically touches, so on a
+    two-pad tie the two END CAPS lift for one net each and each tied net is
+    walled off by the cap at the other end.
+
+    So a tie's copper is lifted for every net in the group it bridges. Narrow
+    by construction, and it does NOT reopen what the per-pad rule exists to
+    prevent:
+      * only footprints that DECLARE a tie group qualify, which watchy's
+        antenna and esp_prog's tab do not;
+      * only the nets of pads IN that group are added, so a third net is still
+        blocked by the same copper;
+      * the group is matched per group, so a footprint carrying two independent
+        ties never lends one group's nets to the other's copper.
+
+    A piece touching NO pad falls back to the union of the footprint's tie
+    nets: on a net-tie footprint that copper can only be more of the same
+    bridge, and leaving it blocking is what cages the pad in the first place.
+
+    The subset chain still holds -- `graphic_effective_nets` unifies by CLUSTER
+    and already carries both tied nets for this copper, so this can only ever
+    approach the checker's answer, never exceed it.
+    """
+    groups = getattr(fp, 'net_tie_groups', None) or []
+    if not groups:
+        return set()
+    by_number = {str(pd.pad_number): pd.net_id for pd in fp.pads if pd.net_id}
+    group_nets = [{by_number[str(n)] for n in grp if str(n) in by_number}
+                  for grp in groups]
+    add = set()
+    for gn in group_nets:
+        if touched & gn:
+            add |= gn
+    if not touched:
+        for gn in group_nets:
+            add |= gn
+    return add
+
+
+_GRAPHIC_OWN_PAD_NETS = {}  # set per check run beside _GRAPHIC_EFFECTIVE_NETS
+
+
+_FOOTPRINT_OWN_COPPER_NETS = {}  # likewise; see footprint_own_copper_nets
+
+
+def footprint_own_copper_nets(pcb_data):
+    """`{footprint key: frozenset(net_ids)}` -- the nets of a footprint's OWN
+    pads that its own net-less copper touches (#995).
+
+    KiCad gives a footprint's graphic copper no net, so it grades every contact
+    between that copper and a net's copper as `shorting_items` (or `clearance`,
+    short of contact) against `<no net>` -- esp_prog's SOT-89 tab against pad
+    2's own track, and against pad 2 itself on the unrouted board. When the
+    part's copper touches exactly ONE net's pads, that contact is the pad's own
+    copper and nothing is shorted: check_drc waives it and publishes it as an
+    accepted `footprint-own-copper` row, which kicad_drc_compare subtracts from
+    KiCad's side.
+
+    Pads only, never tracks or vias: a track that touches the art cannot make
+    its own net "own" (a GND track on esp_prog's tab is a real GND short to
+    `Net-(C1-Pad1)`, which KiCad reports in the same `<no net>` form). A part
+    whose copper touches two nets' pads (an antenna fed and grounded, a solder
+    jumper, a net tie) gets no single net, so nothing on it is accepted.
+    Touch is judged at the segment endpoints, as `graphic_own_pad_nets` does.
+    """
+    out = {}
+    fps = getattr(pcb_data, 'footprints', None) or {}
+    for g in pcb_data.segments:
+        if not getattr(g, 'graphic', False) or g.net_id:
+            continue
+        owner = getattr(g, 'owner_ref', '')
+        fp = fps.get(owner) if owner else None
+        if fp is None:
+            continue
+        nets = out.setdefault(owner, set())
+        hw = g.width / 2.0
+        for pd in fp.pads:
+            # expanded against [layer]: `*.Cu` and `F&B.Cu` both count (#1046)
+            if not pd.net_id or g.layer not in expand_pad_layers(pd.layers or [], [g.layer]):
+                continue
+            if min(point_to_pad_distance(g.start_x, g.start_y, pd),
+                   point_to_pad_distance(g.end_x, g.end_y, pd)) <= hw + 1e-6:
+                nets.add(pd.net_id)
+    return {k: frozenset(v) for k, v in out.items()}
+
+
+def _footprint_own_copper_owner(seg_a, seg_b, net_a, net_b) -> str:
+    """The owning footprint's key when a WAIVED pair is a part's own net-less
+    copper against the one net its own pads give it (#995), else ''.
+
+    `seg_b` is None for a via or pad partner; only its net is read.
+    """
+    for g, other, other_net in ((seg_a, seg_b, net_b), (seg_b, seg_a, net_a)):
+        if (g is None or not getattr(g, 'graphic', False) or g.net_id
+                or not other_net or getattr(other, 'graphic', False)):
+            continue
+        owner = getattr(g, 'owner_ref', '')
+        if owner and _FOOTPRINT_OWN_COPPER_NETS.get(owner) == frozenset((other_net,)):
+            return owner
+    return ''
+
+
+def _footprint_own_copper_row(pcb_data, owner, net_id, layer, gap, pos):
+    """The accepted row `_footprint_own_copper_owner` publishes (#995).
+
+    `owner` is the file's reference (KiCad names the part that way), `net2` is
+    KiCad's own spelling of the graphic's net, and `kicad_class` is the item
+    KiCad raises: `shorting_items` at contact, `clearance` short of it.
+    """
+    fp = (getattr(pcb_data, 'footprints', None) or {}).get(owner)
+    net = pcb_data.nets.get(net_id)
+    return {'type': 'footprint-own-copper',
+            'net1': net.name if net else f'net_{net_id}',
+            'net2': '<no net>',
+            'owner': getattr(fp, 'reference', '') or owner,
+            'layer': layer,
+            'gap_mm': round(gap, 4),
+            'kicad_class': 'shorting_items' if gap <= 1e-6 else 'clearance',
+            'loc1': (float(pos[0]), float(pos[1])),
+            'accepted': 'footprint-own-copper'}
 
 
 def _graphic_pair_is_same_net(seg_a, seg_b, net_a, net_b):
@@ -2862,11 +3061,16 @@ _RINGS_VECTOR_MIN_EDGES = 32
 
 def _rings_edge_arrays(rings):
     """(ex1, ey1, dx, dy, len_sq) float64 arrays over every ring edge."""
+    # The fingerprint must cover the VERTICES, not just the counts and the
+    # first point: a ring whose vertices move while keeping the same count
+    # would otherwise be served its old edges. The entry also HOLDS the list,
+    # so a freed list's id reused by a new one cannot serve the old arrays
+    # (#5f98ef95).
     key = id(rings)
     fp = (len(rings), tuple(len(r) for r in rings),
-          tuple(rings[0][0]) if rings and len(rings[0]) else None)
+          tuple(tuple(map(float, v)) for r in rings for v in r))
     hit = _RINGS_EDGE_CACHE.get(key)
-    if hit is not None and hit[0] == fp:
+    if hit is not None and hit[2] is rings and hit[0] == fp:
         return hit[1]
     ex1, ey1, ex2, ey2 = [], [], [], []
     for ring in rings:
@@ -2880,7 +3084,7 @@ def _rings_edge_arrays(rings):
     arrays = (x1, y1, x2, y2, dx, dy, dx * dx + dy * dy)
     if len(_RINGS_EDGE_CACHE) > 8:
         _RINGS_EDGE_CACHE.clear()
-    _RINGS_EDGE_CACHE[key] = (fp, arrays)
+    _RINGS_EDGE_CACHE[key] = (fp, arrays, rings)
     return arrays
 
 
@@ -3890,7 +4094,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
             # only an art-MEETS-art pair is dropped, never the actionable
             # TRACK end paired with art (#337, #722).
             _dangles[(s.net_id, s.layer)].append(
-                (x, y, s.width, getattr(s, 'graphic', False), id(s)))
+                (x, y, s.width, getattr(s, 'graphic', False), s))
     # The definition's "ONLY" (#984): two ends whose segments already meet
     # elsewhere -- strict_joint_roots, exact joints only -- hang nothing on
     # the overlap. Built per net on the first candidate pair.
@@ -3903,7 +4107,7 @@ def run_drc(pcb_file: str, clearance: float = 0.1, net_patterns: Optional[List[s
                 [s for s in pcb_data.segments if s.net_id == nid],
                 _vias_by_net.get(nid, ()), pcb_data.pads_by_net.get(nid, ()),
                 _copper)
-        return r.get(oa) == r.get(ob)
+        return r.get(id(oa)) == r.get(id(ob))
 
     for (net_id, layer), ends in _dangles.items():
         for i in range(len(ends)):

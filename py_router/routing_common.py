@@ -32,6 +32,77 @@ from length_matching import (
 )
 
 
+def min_routable_channel_gap(pcb_data, package_types=('BGA',)):
+    """Smallest edge-to-edge pad gap on any fine-pitch package, in mm.
+
+    This is the width of the narrowest channel a track must pass through to
+    escape the package. A track of width W at clearance C needs
+    ``W + 2*C`` of room, so if that exceeds this gap the track CANNOT fit
+    between the pads -- no amount of search, rip-up or rescue will help.
+
+    Returns (gap_mm, reference, footprint_name) for the tightest package, or
+    (None, None, None) when the board has no fine-pitch package.
+
+    Only pads on DIFFERENT nets are considered: two pads of one net (a
+    thermal/EP pad split, a net-tie) are not a channel a track routes
+    through. Pads that overlap (gap <= 0) are skipped for the same reason --
+    an exposed-pad cluster is not a channel either.
+
+    BGA ONLY by default. A BGA's inner pads can ONLY escape between their
+    neighbours, so its channel is a hard constraint. A QFN/QFP's pads are all
+    on the package perimeter and the router can approach them from outside,
+    so a narrow QFN channel is a difficulty, not a wall -- including QFN here
+    flagged boards that route fine (haasoscope U2 is a 0.4mm-pitch QFN with a
+    0.200mm channel, yet the board routes 222 of 223 nets).
+    """
+    best = None
+    for pkg in package_types:
+        for fp in find_components_by_type(pcb_data, pkg):
+            pads = fp.pads
+            if not pads or len(pads) < 4:
+                continue
+            for i in range(len(pads)):
+                a = pads[i]
+                for j in range(i + 1, len(pads)):
+                    b = pads[j]
+                    if a.net_id == b.net_id and a.net_id != 0:
+                        continue
+                    dx = abs(a.global_x - b.global_x)
+                    dy = abs(a.global_y - b.global_y)
+                    # Axis-aligned pads: separated if EITHER axis clears.
+                    gx = dx - (a.size_x + b.size_x) / 2.0
+                    gy = dy - (a.size_y + b.size_y) / 2.0
+                    g = max(gx, gy)
+                    if g <= 0:
+                        continue          # overlapping: not a channel
+                    if best is None or g < best[0]:
+                        best = (g, fp.reference, fp.footprint_name)
+    if best is None:
+        return (None, None, None)
+    return best
+
+
+def check_track_width_fits(pcb_data, track_width, clearance,
+                           package_types=('BGA',)):
+    """Does `track_width` at `clearance` fit the tightest fine-pitch channel?
+
+    Returns (ok, gap_mm, reference, footprint_name, needed_mm). `ok` is True
+    when the board has no fine-pitch package, or when the track fits.
+
+    Motivated by a measured failure: on haasoscope_pro_max_test (a 0.8mm-pitch
+    G529 BGA with 0.4mm pads) the default 0.3mm track at 0.09mm clearance
+    needs 0.48mm but the channel is 0.40mm, so the track cannot pass between
+    the pads. The router spent 61868 iterations, routed 0 of 11 single-ended
+    nets, and left the board with MORE disconnected nets (9) than it started
+    with (4). Re-run at 0.15mm it routed 222 of 223 and left 3. The router
+    already printed a hint naming the fix; this makes it actionable.
+    """
+    gap, ref, name = min_routable_channel_gap(pcb_data, package_types)
+    if gap is None:
+        return (True, None, None, None, None)
+    needed = track_width + 2.0 * clearance
+    return (needed <= gap, gap, ref, name, needed)
+
 def package_proximity_zones(pcb_data, bga_proximity_radius: float):
     """(min_x, min_y, max_x, max_y, radius_mm) proximity-field rects for
     EVERY fine-pitch package -- BGA, QFN, QFP (#585 item 4). Unlike the hard

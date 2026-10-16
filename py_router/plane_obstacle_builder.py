@@ -13,6 +13,7 @@ from typing import List, Dict, Tuple, Optional
 import numpy as np
 
 from kicad_parser import PCBData, Pad, Segment
+from net_queries import expand_pad_layers as _expand_pad_layers
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import iter_pad_blocked_cells, pad_blocked_cells_array, \
     segment_blocked_cells_array, segment_blocked_spans
@@ -365,7 +366,7 @@ def identify_target_pads(
                 'needs_via': False,
                 'needs_trace': False
             })
-        elif plane_layer in pad.layers or "*.Cu" in pad.layers:
+        elif plane_layer in _expand_pad_layers(pad.layers, [plane_layer]):
             # SMD pad on plane layer - direct zone connection
             target_pads.append({
                 'pad': pad,
@@ -1173,7 +1174,7 @@ def build_routing_obstacle_map(
                 continue
             for pad in pads:
                 # Check if pad is on the route layer
-                if route_layer in pad.layers or "*.Cu" in pad.layers:
+                if route_layer in _expand_pad_layers(pad.layers, [route_layer]):
                     gx, gy = coord.to_grid(pad.global_x, pad.global_y)
                     half_width = pad.size_x / 2
                     half_height = pad.size_y / 2

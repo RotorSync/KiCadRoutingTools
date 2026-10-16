@@ -314,12 +314,27 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
     _nc = getattr(config, 'net_clearances', None) or None
     _bec = getattr(config, 'board_edge_clearance', 0.0) or 0.0
 
+    # C3 (#bulk-profile): per-pass wall timing for the graze window, gated by
+    # KICAD_CLEANUP_TIMING=1 (measurement only -- never changes behavior).
+    import time as _ct_time
+    _ct_on = (os.environ.get('KICAD_CLEANUP_TIMING', '0').strip().lower()
+              not in ('0', 'false', 'off', 'no'))
+    def _ct(name):
+        if not _ct_on:
+            return None
+        return (_ct_time.monotonic(), name)
+    def _ct_end(t):
+        if t is not None:
+            print(f"[CLEANUP_TIMING]{label}{t[1]}: {_ct_time.monotonic()-t[0]:.2f}s")
+
     if graze:
         _prog("graze prune")
+        _t = _ct("graze_prune")
         _gz_segs, _gz_nets, _gz_strip = prune_grazing_segments(
             results, pcb_data, scope_net_ids, clearance=config.clearance,
             check_foreign_segments=True, keep_input_copper=keep_input_copper,
             net_clearances=_nc)
+        _ct_end(_t)
         counts['graze_pruned'] = _gz_segs
         _trace('graze')
         strip.extend(_gz_strip)
@@ -330,9 +345,11 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         # and that prune_grazing_segments' strict gate refused (the surviving A~C
         # overlap is non-coincident), by welding the solidly-overlapping neighbours
         # coincident (picodvi DVI_CK terminal-leg jog).
+        _t = _ct("weld_detour")
         _wd_segs, _wd_nets, _wd_strip = weld_redundant_grazing_detours(
             results, pcb_data, scope_net_ids, clearance=config.clearance,
             keep_input_copper=keep_input_copper, net_clearances=_nc)
+        _ct_end(_t)
         counts['detours_welded'] = _wd_segs
         _trace('weld_detour')
         strip.extend(_wd_strip)
@@ -342,10 +359,12 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
 
     if octolinear:
         _prog("octolinear graze re-bend")
+        _t = _ct("octolinear")
         _nz_segs, _nz_nets, _nz_strip, _ = nudge_grazing_octolinear(
             results, pcb_data, scope_net_ids, clearance=config.clearance,
             keep_input_copper=keep_input_copper,
             net_clearances=_nc, board_edge_clearance=_bec)
+        _ct_end(_t)
         counts['octolinear_nudged'] = _nz_segs
         _trace('octolinear')
         strip.extend(_nz_strip)
@@ -354,6 +373,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                   f"on {_nz_nets} net(s)")
 
     _prog("graze micro-shift")
+    _t = _ct("microshift")
     _ms_segs, _ms_nets, _ms_strip, _ = nudge_grazing_microshift(
         results, pcb_data, scope_net_ids, clearance=config.clearance,
         max_shift=(microshift_max_shift if microshift_max_shift is not None
@@ -367,6 +387,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         # `config.hole_clearance` override reaches resolve_hole_clearance
         # rather than being silently dropped. Both fronts call this pipeline.
         config=config)
+    _ct_end(_t)
     counts['microshifted'] = _ms_segs
     _trace('microshift')
     strip.extend(_ms_strip)
@@ -376,6 +397,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
 
     if via_nudge:
         _prog("via nudge")
+        _t = _ct("via_nudge")
         _vn_moved, _vn_nets, _ = nudge_grazing_vias(
             results, pcb_data, scope_net_ids, clearance=config.clearance,
             hole_to_hole=config.hole_to_hole_clearance,
@@ -388,6 +410,7 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             net_clearances=_nc, board_edge_clearance=_bec,
             same_net_pad_clearance=getattr(config, 'same_net_pad_clearance',
                                            -1.0))  # #581
+        _ct_end(_t)
         counts['vias_nudged'] = _vn_moved
         _trace('via_nudge')
         if _vn_moved:
@@ -549,6 +572,91 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                   f"{_sm_stats.get('spans', 0)} staircase span(s) on "
                   f"{_sm_nets} net(s), -{_sm_stats.get('saved_mm', 0.0):.2f} mm "
                   f"of copper (#536)")
+
+    # Beautification pass 1 (9c): professional hand-routing look. PASS A trims
+    # genuinely-dangling copper back to the last real junction; PASS B re-bends
+    # acute/odd-angle pad entries to enter near-perpendicular to the pad edge.
+    # Both are conservative -- connectivity-preserving (PASS A gated per-net on
+    # check_net_connectivity, PASS B preserves endpoints by construction) and
+    # exact-clearance-gated -- so they never add DRC violations or break a net.
+    # They run AFTER smoothing (so they see the final copper shape) but BEFORE
+    # close_soft_joints (PASS A removes copper; close must stay the last copper
+    # step per #319 ordering). Default-ON; KICAD_BEAUTIFY=0 disables for A/B.
+    _beautify_env = (env_knobs.BEAUTIFY or '').strip().lower()
+    _beautify_on = _beautify_env in ('', '1', 'true', 'on')
+    if _beautify_on:
+        _prog("beautify")
+        from beautify import beautify_stub_cleanup, beautify_pad_entry
+        # PASS A (stub trim) skips protected / impedance nets -- removing
+        # copper from a matched pair or impedance leg could break its length
+        # matching / coupling, exactly like smoothing. PASS B (pad-entry
+        # re-bend) does NOT skip them: it only re-angles the final approach
+        # at a pad (endpoint-preserving, exact-clearance-gated), which is a
+        # safe cosmetic change even on a pair leg.
+        _skip = _smooth_skip_net_ids(pcb_data)
+        _b_removed, _ = beautify_stub_cleanup(
+            pcb_data, scope_net_ids=_sub_scope, skip_net_ids=_skip)
+        _b2a, _b2b = beautify_pad_entry(
+            pcb_data, config=config, scope_net_ids=_sub_scope)
+        # Pass 2b sub-passes 1 + 3: jog consolidation then pad-entry redo.
+        # Both are conservative (exact-clearance-gated incl keepout/edge,
+        # same-net-overlap-guarded, per-net connectivity-gated) and skip
+        # protected/impedance nets like stub cleanup.
+        from beautify_jog import (beautify_jog_consolidation,
+                                  beautify_pad_entry_redo)
+        _b3a, _b3b = beautify_jog_consolidation(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip)
+        _b4a, _b4b = beautify_pad_entry_redo(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip)
+        # Pass 2b sub-pass 4: stub repair (Class B off-center pad/via landings
+        # extended to center, same-net gap-pair completion, safe spur trim).
+        # Conservative like the others: exact-clearance-gated incl keepout/edge,
+        # per-net connectivity-gated, skips protected/impedance nets.
+        from beautify_stub_repair import beautify_stub_repair
+        _b5a, _b5b = beautify_stub_repair(
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            skip_net_ids=_skip)
+        _b_removed = list(_b_removed) + list(_b2a) + list(_b3a) + list(_b4a) + list(_b5a)
+        _b_added = list(_b2b) + list(_b3b) + list(_b4b) + list(_b5b)
+        if keep_input_copper:
+            # Input-file copper is read-only (chained flows whose earlier
+            # stages author escape stubs must still see them verbatim): PASS A
+            # may only trim THIS-RUN copper. Keep input segments as anchors.
+            _routed_ids = {id(s) for r in results for s in (r.get('new_segments') or [])}
+            _b_removed = [s for s in _b_removed if id(s) in _routed_ids]
+        if _b_removed or _b_added:
+            # Removed copper must be dropped from BOTH pcb_data and the
+            # write-list. After smoothing, pcb_data.segments and a results
+            # entry can hold DIFFERENT Segment object instances for the same
+            # copper, so match by geometry+net signature, not by object id.
+            def _sig(s):
+                a = (round(min(s.start_x, s.end_x), 3), round(min(s.start_y, s.end_y), 3))
+                b = (round(max(s.start_x, s.end_x), 3), round(max(s.start_y, s.end_y), 3))
+                return (a, b, s.layer, round(s.width, 3), s.net_id)
+            rem_sigs = {_sig(s) for s in _b_removed}
+            routed_sigs = {_sig(s) for r in results for s in (r.get('new_segments') or [])}
+            for r in results:
+                segs = r.get('new_segments')
+                if segs is not None:
+                    r['new_segments'] = [s for s in segs if _sig(s) not in rem_sigs]
+            for s in _b_removed:
+                if _sig(s) not in routed_sigs:
+                    strip.append(s)
+            rem_ids = {id(s) for s in _b_removed}
+            pcb_data.segments = [s for s in pcb_data.segments if id(s) not in rem_ids]
+            pcb_data.segments.extend(_b_added)
+            # Add the re-bent copper to ONE results entry (there may be several
+            # after smoothing); adding to every entry would double-emit it.
+            _target = next((r for r in results if r.get('new_segments') is not None), None)
+            if _target is not None:
+                _target.setdefault('new_segments', []).extend(_b_added)
+            counts['beautify_removed'] = len(_b_removed)
+            counts['beautify_added'] = len(_b_added)
+            _trace('beautify')
+            print(f"{label}Beautify: trimmed {len(_b_removed)} dangling "
+                  f"segment(s), re-bent {len(_b_added)//2} pad entry/ies")
 
     # FINAL copper step (#319 ordering): nothing below may remove copper.
     # KICAD_NO_SOFT_JOINT_BRIDGE=1 is an A/B ablation knob (like

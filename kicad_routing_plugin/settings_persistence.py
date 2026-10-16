@@ -111,6 +111,7 @@ def get_dialog_settings(dialog):
         'keep_input_copper': dialog.keep_input_copper.GetValue(),
         'smoothing': dialog.smoothing.GetValue(),
         'force_reroute': dialog.force_reroute.GetValue(),
+        'incremental_from': dialog.incremental_from.GetValue(),
         'mps_segment_intersection': dialog.mps_segment_intersection.GetValue(),
         'no_crossing_layer_check': dialog.no_crossing_layer_check.GetValue(),
         'can_swap_to_top': dialog.can_swap_to_top.GetValue(),
@@ -186,6 +187,7 @@ def get_dialog_settings(dialog):
         'centerline_setback': dialog.differential_tab.centerline_setback.GetValue(),
         'centerline_setback_check': dialog.differential_tab.centerline_setback_check.GetValue(),
         'polarity_swap_nets_text': dialog.differential_tab.polarity_swap_nets_text.GetValue(),
+        'explicit_pairs_text': dialog.differential_tab.explicit_pairs_text.GetValue(),
         'gnd_via_check': dialog.differential_tab.gnd_via_check.GetValue(),
         'intra_match_check': dialog.differential_tab.intra_match_check.GetValue(),
         'ac_couple_check': dialog.differential_tab.ac_couple_check.GetValue(),
@@ -490,6 +492,8 @@ def restore_dialog_settings(dialog, settings):
         dialog.smoothing.SetValue(settings['smoothing'])
     if 'force_reroute' in settings:
         dialog.force_reroute.SetValue(settings['force_reroute'])
+    if 'incremental_from' in settings:
+        dialog.incremental_from.SetValue(settings['incremental_from'])
     if 'mps_segment_intersection' in settings:
         dialog.mps_segment_intersection.SetValue(settings['mps_segment_intersection'])
     if 'no_crossing_layer_check' in settings:
@@ -663,6 +667,9 @@ def restore_dialog_settings(dialog, settings):
         # Migrate the pre-#279 boolean: True -> allow all pairs, False -> none.
         dialog.differential_tab.polarity_swap_nets_text.SetValue(
             '*' if settings['fix_polarity_check'] else '')
+    if 'explicit_pairs_text' in settings:
+        dialog.differential_tab.explicit_pairs_text.SetValue(
+            settings['explicit_pairs_text'])
     if 'gnd_via_check' in settings:
         dialog.differential_tab.gnd_via_check.SetValue(settings['gnd_via_check'])
     if 'intra_match_check' in settings:

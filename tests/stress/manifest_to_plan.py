@@ -319,6 +319,10 @@ LIST_FLAGS = {
     # allowlist survives as a list param that ai_plan's alias routes to the
     # diff tab's polarity_swap_nets_text field.
     '--polarity-swap-nets': 'polarity_swap_nets',
+    # route_diff's explicit-pair escape hatch (repeatable, nargs=2 'POS NEG').
+    # A flat list of net-name tokens accumulates across occurrences; the GUI
+    # control parses them back into pairs.
+    '--explicit-pair': 'explicit_pairs',
     # #486: route.py's coplanar-waveguide net allowlist (nargs='+' globs).
     # LIST, not FLAG_PARAMS -- as a scalar flag only the FIRST pattern survived.
     '--coplanar-nets': 'coplanar_nets',

@@ -2,7 +2,7 @@
 
 High-performance A* grid router implemented in Rust with Python bindings via PyO3.
 
-**Current Version: 0.23.1**
+**Current Version: 0.27.0**
 
 > **Release note:** the 0.20.0 per-platform binaries are published as of
 > [v0.20.0](https://github.com/drandyhaas/KiCadRoutingTools/releases/tag/v0.20.0),
@@ -311,23 +311,22 @@ src/
 
 ## Version History
 
-### 0.23.1 (2026-10-13)
+### 0.27.0 (2026-08-29)
 
-- **`pair_search`**: the whole-route snap's grid search for a PAIR
-  (`awx/whole_snap.py`, `route()` -> `search(..., poses=True)`), ported
-  exactly as `lane_search` ports a single's -- A* over (cell, heading, vias
-  taken, straight steps owed, straight steps taken) from pose to pose, the pair
-  router's own moves (45-degree turns at most, each only with no straight step
-  owed; a via only after the via's straight steps, one heading through it), an
-  opposite-hands pair's first dive its crossover (its clearance a test the
-  Python makes, called back and kept), the staircase and share prices, and the
-  multi-start search from every start pose to any end pose (no heuristic; with
-  no path, the farthest along the lane it got). The heap orders entries as
-  Python's tuples do, so the same states are expanded in the same order: the
-  snapped plans are byte-identical to the Python search's. An older binary
-  searches in Python.
-
-### 0.23.0 (2026-09-26)
+- A* inner-loop speed: word-at-a-time swept-capsule scan in
+  GridObstacleMap.segment_blocked (crate 0.27.0). Wide power trunks
+  (margins of 3-8 grid cells => 49-289 probes per move) previously called
+  is_blocked on EVERY cell in the swept box; the fast path now loads each
+  row's covering bitmap words from both the dynamic and static bitmaps and
+  distance-checks only SET bits (with the source/target override applied
+  identically to is_blocked), skipping whole empty words. Byte-identical
+  search behaviour: same nets, same order, same expansions, same results --
+  verified by identical iteration sums and identical check_connected /
+  check_drc counts on carrier + kitdev + glasgow. Measured on the carrier
+  bulk route step-6: user time 465.6s -> 370.8s (ABBA back-to-back, ~20%
+  faster), with the sweep being ~71% of segment_blocked calls. Falls back
+  to the exact per-cell loop whenever BGA zones or bitmap overflow cells are
+  present, so boards with those features behave identically to before.
 
 - **`lane_search`**: the whole-route snap's grid search for a single lane
   (`awx/whole_snap.py`, `route()` -> `search()`), ported exactly -- A* over
@@ -435,6 +434,55 @@ src/
   hand over their `bounds` clipping verbatim: a terminal whose block lies
   wholly outside `bounds` must add no cells, exactly as Python's `range()` did.
   `add_allowed_cell` is unchanged and still exported.
+
+### 0.24.0 (2026-08-27)
+
+- C2 fruitless-iteration cap: `fruitless_pct` parameter on `route_multi` /
+  `route_with_frontier` -- a cumulative-progress check on the #529 dynamic
+  iteration extension. A search contouring a wall keeps improving `best_h` by
+  tiny per-tranche quanta (2 cells / 2%) and can ride to the 1e7 ceiling
+  without ever approaching the target; once the first tranche is granted,
+  extension is denied while `best_h` is still above `fruitless_pct *
+  initial_h`, so the search falls back to the caller's rip-up ladder sooner.
+  0.0 (the default) = disabled, byte-identical to prior behavior. Measured on
+  the carrier bulk route: capping the dynamic-iteration ceiling at 600k cut
+  step-6 user time ~19% (590s -> 477s) with connectivity/DRC/score unchanged;
+  the cumulative check is the safer default than a hard ceiling for boards
+  whose searches legitimately need long detours.
+
+### 0.25.0 (2026-08-28)
+
+- Lane A adaptive fruitless cap: RATE-OF-IMPROVEMENT rule on the #529 dynamic
+  iteration extension. `rate_window` / `rate_cells` / `rate_pct` parameters on
+  `route_multi` / `route_with_frontier` (defaults 0 / 0.0 / 0.0 = disabled,
+  byte-identical to prior behavior). Once `rate_window` tranches have been
+  granted, extension is denied unless `best_h` has dropped by at least
+  max(`rate_cells` grid cells, `rate_pct`% of `initial_h`) over that window
+  -- sustained meaningful progress, not minimal per-tranche creep. A
+  wall-contouring search whose `best_h` decays at ~1-2%/tranche (the C2
+  carrier grinders) stops earning and falls back to the rip-up ladder sooner;
+  a genuine long detour whose `best_h` drops ~7-15%/tranche (the C2 kitdev
+  completers that a hard CEILING=600000 wrongly cut, burning +5.1M iters in
+  premature rip-up fallback) keeps riding. Pure iteration-count accounting on
+  deterministic values: identical across threads and runs. The C2
+  `fruitless_pct` fixed-fraction cap remains available for A/B.
+  Calibration-only trace: `GRID_ROUTER_TRACE=1` emits one line per tranche
+  grant/denial to stderr (never affects search state).
+
+### 0.24.0 (2026-08-27)
+
+- C2 fruitless-iteration cap: `fruitless_pct` parameter on `route_multi` /
+  `route_with_frontier` -- a cumulative-progress check on the #529 dynamic
+  iteration extension. A search contouring a wall keeps improving `best_h` by
+  tiny per-tranche quanta (2 cells / 2%) and can ride to the 1e7 ceiling
+  without ever approaching the target; once the first tranche is granted,
+  extension is denied while `best_h` is still above `fruitless_pct *
+  initial_h`, so the search falls back to the caller's rip-up ladder sooner.
+  0.0 (the default) = disabled, byte-identical to prior behavior. Measured on
+  the carrier bulk route: capping the dynamic-iteration ceiling at 600k cut
+  step-6 user time ~19% (590s -> 477s) with connectivity/DRC/score unchanged;
+  the cumulative check is the safer default than a hard ceiling for boards
+  whose searches legitimately need long detours.
 
 ### 0.21.1 (2026-08-16)
 

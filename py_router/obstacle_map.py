@@ -242,6 +242,19 @@ def build_base_obstacle_map(pcb_data: PCBData, config: GridRouteConfig,
 
     # Add segments as obstacles (excluding nets we'll route - their stubs added per-net)
     # Use actual segment width for obstacle, and layer-specific width for routing track
+    # #908: the nets each piece of FOOTPRINT copper is lifted for. A
+    # footprint own copper is net-0 foreign copper to every net, so stamping
+    # it whole SEALS the pad it was drawn around (esp_prog U2 tab notches
+    # around pad 2). `graphic_own_pad_nets` answers, per segment, which nets
+    # that copper is the pad own copper FOR; the rows are recorded below so
+    # the per-net lift can remove exactly them.
+    try:
+        from check_drc import graphic_own_pad_nets
+        _own_pad_nets = graphic_own_pad_nets(pcb_data)
+    except Exception:
+        _own_pad_nets = {}      # never let a diagnosis break a build
+    _own_pad_rows: Dict[int, list] = {}
+    _own_pad_via_rows: Dict[int, list] = {}
     _seg_cell_batch: Dict[int, list] = {}
     _seg_via_batch: list = []
     # #908: rows that the own-pad lift may later REMOVE must be stamped into

@@ -219,7 +219,7 @@ def _check_soft_joints(net_id, name, net_segs, net_vias, net_pads,
             # flag and only an art-MEETS-art pair is dropped.
                 continue  # its copper reaches a via / own pad = legitimate
             dangles[s.layer].append((x, y, s.width, getattr(s, 'graphic', False),
-                                     id(s)))
+                                     s))
 
     soft_pts = set()
     roots = []   # check_drc's "ONLY" test (#984), built on the first candidate
@@ -228,7 +228,7 @@ def _check_soft_joints(net_id, name, net_segs, net_vias, net_pads,
         if not roots:
             roots.append(strict_joint_roots(net_segs, net_vias, net_pads,
                                             copper_layers))
-        return roots[0].get(oa) == roots[0].get(ob)
+        return roots[0].get(id(oa)) == roots[0].get(id(ob))
 
     for layer, ends in dangles.items():
         for i in range(len(ends)):
@@ -736,6 +736,73 @@ def _check_unsupported_vias(net_id, name, net_segs, net_vias, net_pads,
                 f"only, so it spans {len(span)} layer(s) but joins none "
                 f"(KiCad via_dangling)",
                 size=getattr(v, 'size', None)))
+
+
+def via_support_parts(v, net_segs, net_pads, net_zones, copper_layers):
+    """WHICH copper reaches via ``v``'s barrel, split so a caller can re-derive
+    the support after removing segments (#1063: collapse_strict_redundant must
+    never leave a via this checker calls dangling, and it grades that without
+    re-running the whole scan per candidate).
+
+    Returns ``(span, fixed, by_seg)``: the via's copper-layer span, the layers
+    supported by pads and zones (``fixed``), and ``{segment index: layer}`` for
+    every segment whose copper reaches the barrel. The support
+    ``_check_unsupported_vias`` grades is ``fixed | set(by_seg.values())``.
+    Pad credit is barrel-overlap, not centre-containment (#695) -- see the note
+    at the pad loop below."""
+    span = _via_span(v, copper_layers)
+    r = (getattr(v, 'size', 0.6) or 0.6) / 2.0
+    # Collect WHICH layers support the barrel, not merely whether any does.
+    # A via exists to join layers, so one supported layer means it joins
+    # nothing -- that is KiCad's own `via_dangling` rule ("fewer than two
+    # layers connected"), and short-circuiting at the first hit could not
+    # express it: run 11 shipped a board KiCad flagged with 64 dangling
+    # vias while this check reported none, because every one of them had
+    # copper on exactly one end.
+    by_seg = {}
+    for i, s in enumerate(net_segs):
+        if s.layer not in span:
+            continue
+        if _pt_seg_dist(v.x, v.y, s.start_x, s.start_y,
+                        s.end_x, s.end_y) < r + s.width / 2 - 1e-6:
+            by_seg[i] = s.layer
+    fixed = set()
+    for p in net_pads:
+        if getattr(p, 'pad_type', '') == 'np_thru_hole':
+            continue  # NPTH pads have no copper
+        if p.drill and p.drill > 0:
+            on = set(span)  # plated barrel spans all copper layers
+        else:
+            pl = set(p.layers or [])
+            on = set(span) if any('*' in L for L in pl) else (span & pl)
+        # The barrel has a RADIUS against a track (above), so it has one
+        # against a pad too. `margin` inflates the EXACT pad outline, so
+        # this reads "the barrel copper overlaps the pad copper" -- the
+        # same GEOMETRY as check_connected.py's via-in-pad union and
+        # check_drc's via-in-edge-pad exemption, with COINCIDENCE_TOL kept
+        # as the floor exactly as it is there. Crediting the CENTRE only
+        # (COINCIDENCE_TOL, 0.02mm) made this checker contradict the
+        # authoritative connectivity model on copper KiCad grades joined,
+        # and check_weird's exit code is chain-blocking: an off-centre
+        # via-in-pad read as `dangling via` forced a reroute lap (#695).
+        #
+        # The LAYER model above is NOT the same, and this is only geometry
+        # parity: check_connected expands pad.layers (dropping *.Mask and
+        # friends) and unions only on a SHARED copper layer, while `on`
+        # here hands a drilled pad -- or one carrying any '*' layer -- the
+        # via's whole span. That predates #695 and no board in the corpus
+        # has a pad whose copper layers are a strict subset, but a plated
+        # pad declaring only F/B.Cu would let a buried via grazing its ring
+        # claim an inner layer. Left alone deliberately; fixing it is a
+        # different behaviour change from the one this comment describes.
+        if on and not on <= fixed and _point_in_pad(
+                v.x, v.y, p, margin=max(r - 1e-6, COINCIDENCE_TOL)):
+            fixed |= on
+    for z in net_zones:
+        if z.layer in span and z.layer not in fixed and point_in_polygon(
+                v.x, v.y, z.polygon):
+            fixed.add(z.layer)
+    return span, fixed, by_seg
 
 
 def _check_orphan_islands(net_id, name, net_segs, net_vias, net_pads,

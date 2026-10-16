@@ -914,7 +914,7 @@ def _merge_staged_oracle_copper(orc, results_data, pcb_data,
 
 
 def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
-                               results_data, write_model, scope_names, config):
+                               results_data, *args):
     """Bridge the soft joints copper laid AFTER the run's cleanup left (#984).
 
     close_soft_joints lives in run_post_route_cleanup, which runs before the
@@ -929,13 +929,32 @@ def _late_soft_joint_bridge984(pcb_data, output_file, return_results,
     """
     import copy as _copy
     from pcb_modification import close_soft_joints
+    # Two call forms are in the wild. The #984 port's is
+    # (results_data, scope_names, config); the pre-port one threaded the GUI
+    # write model through as (results_data, write_model, scope_names, config).
+    # Disambiguate on arity -- a legacy CLI call passes write_model=None, so a
+    # callable test cannot tell the forms apart.
+    if len(args) == 3:
+        write_model, scope_names, config = args
+    elif len(args) == 2:
+        write_model, (scope_names, config) = None, args
+    else:
+        raise TypeError(
+            "_late_soft_joint_bridge984() takes 5 or 6 positional arguments "
+            f"({4 + len(args)} given)")
     try:
         if return_results:
             rd = results_data if results_data is not None else {}
-            segs_by_net, vias_by_net = write_model(rd)
             board = _copy.copy(pcb_data)
-            board.segments = [s for _l in segs_by_net.values() for s in _l]
-            board.vias = [v for _l in vias_by_net.values() for v in _l]
+            if write_model is not None:
+                segs_by_net, vias_by_net = write_model(rd)
+                board.segments = [s for _l in segs_by_net.values() for s in _l]
+                board.vias = [v for _l in vias_by_net.values() for v in _l]
+            else:
+                board.segments = [s for r in (rd.get('results') or [])
+                                  for s in (r.get('new_segments') or [])]
+                board.vias = [v for r in (rd.get('results') or [])
+                              for v in (r.get('new_vias') or [])]
         elif output_file and os.path.isfile(output_file):
             from kicad_parser import parse_kicad_pcb as _pk984
             board = _pk984(output_file)
@@ -1204,6 +1223,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 bus_detection_radius: float = 5.0,
                 bus_attraction_radius: float = 5.0,
                 bus_attraction_bonus: int = 5000,
+                # #1146: 'AGGRESSOR:VICTIM:GAP' rules (keep_away.py). None/[]
+                # = off. Cost 0 still measures and reports.
+                keep_away: Optional[List[str]] = None,
+                keep_away_free: float = defaults.KEEP_AWAY_FREE,
+                keep_away_cost: float = defaults.KEEP_AWAY_COST,
                 bus_min_nets: int = 2,
                 guide_corridor_enabled: bool = False,
                 guide_corridor_layer: str = "User.1",
@@ -1218,11 +1242,6 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 bga_proximity_cost: float = 0.2,
                 track_proximity_distance: float = 2.0,
                 track_proximity_cost: float = defaults.TRACK_PROXIMITY_COST,
-                # #1146: 'AGGRESSOR:VICTIM:GAP' rules (keep_away.py). None/[]
-                # = off. Cost 0 still measures and reports.
-                keep_away: Optional[List[str]] = None,
-                keep_away_free: float = defaults.KEEP_AWAY_FREE,
-                keep_away_cost: float = defaults.KEEP_AWAY_COST,
                 debug_lines: bool = False,
                 verbose: bool = False,
                 max_rip_up_count: int = defaults.MAX_RIPUP,
@@ -1332,7 +1351,25 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 # computed from this call's scope; a list is the OUTER run's,
                 # handed to its reconciliation and finalize sub-runs so they
                 # block what it blocked. INTERNAL: no CLI flag, no GUI control.
-                pour_barriers: Optional[List[dict]] = None) -> Tuple[int, int, float]:
+                pour_barriers: Optional[List[dict]] = None,
+                # Phase B Task 2: use the CDT global planner to ORDER nets
+                # (most-congested corridors first) before detailed routing.
+                # Default OFF; no CLI flag this phase. Engine-level so the GUI
+                # shares it. Does NOT change any search region -- only the
+                # order in which nets are attempted.
+                planner_ordering: bool = False,
+                # Incremental routing (--incremental-from): path to a PRIOR
+                # routed output of (essentially) this board, with its sibling
+                # .kicad_pro. When set, batch_route computes the DIRTY net set
+                # (netlist/pad changes plus preserved copper that now grazes a
+                # changed obstacle, via the exact clearance kernels), preserves
+                # every clean net's copper, rips only the dirty nets and routes
+                # them against the preserved copper. KiCad-locked and
+                # #521-protected nets are never ripped. A NULL-EDIT (unchanged
+                # input) preserves everything and routes nothing. The CLI main
+                # passes it; the GUI's incremental_from dialog control feeds it
+                # through the same engine path so both fronts share the logic.
+                incremental_from: Optional[str] = None) -> Tuple[int, int, float]:
     """
     Route single-ended nets using the Rust router.
 
@@ -1409,7 +1446,13 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                # #572: links describe ONE board state; only the finalize
                # custody handoff may set them on a sub-run, never blanket
                # forwarding.
-               'oracle_links'):
+               'oracle_links',
+               # Incremental routing: the dirty-set computation and copper
+               # preservation happen ONCE in the outer run; a reconcile
+               # sub-run must not re-run them against the same previous
+               # output (it would re-strip and re-preserve on a board that
+               # already has the preserved copper).
+               'incremental_from'):
         _reconcile_kwargs.pop(_k, None)
     # #572 lap-authority channel: cleared at ENTRY so an early return can
     # never leave a previous invocation's hints for the caller to harvest.
@@ -1445,6 +1488,23 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             clear_skipped()
         except Exception:
             pass
+        # Run-scoped ledgers that live ON pcb_data (#2a7487ac). The CLI parses
+        # a fresh board per step, so they start empty there -- but the GUI
+        # keeps ONE PCBData across runs and nothing cleared them, so a later
+        # GUI run read an earlier run's victims as its own: the escalation
+        # scope retried them with narrowed copper, the stale-strip scope swept
+        # their input copper, the stub-proximity sources priced them, and a
+        # cell an earlier run registered emitted a shrunk via where a full one
+        # fits. Cleared at the OUTERMOST run only (the same `not _SUMMARY_SINK`
+        # gate the refusal record uses), so a nested sub-run keeps the run's
+        # own state.
+        for _ledger in ('_preexisting_rips', '_rip_override_names',
+                        '_via_unblock_blame'):
+            try:
+                if hasattr(pcb_data, _ledger):
+                    setattr(pcb_data, _ledger, None)
+            except Exception:
+                pass
     if env_knobs.DUMP_BATCH_KWARGS:
         # Parameter-parity probe: dump THIS call's full parameter set so the
         # CLI front (argparse->main) and the GUI front (plan setters->tab
@@ -1684,6 +1744,41 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             print(f"Warning: could not auto-read netclass track widths ({_e}).")
             net_track_widths = {}
 
+    # Fine-pitch TRACK ceiling (round 33/34). A BGA inner pad can only escape
+    # between its neighbours, so a track wider than the channel cannot fit at
+    # all -- no search, rip-up or rescue helps. Measured on
+    # haasoscope_pro_max_test (0.8mm pitch, 0.4mm pads, 0.300mm channel): at
+    # the default 0.3mm track the router routed 0 of 11 single-ended nets and
+    # left the board with MORE disconnected nets (9) than it started with (4).
+    # Auto-narrowed to 0.120mm it left 2, DRC-clean.
+    #
+    # This lives in the ENGINE, not in route.py's main(), so the GUI gets it
+    # too (CLAUDE.md: a fix in a CLI main() is invisible to the GUI). The
+    # explicit-width signal is `track_width_from_class`: TRUE means the width
+    # was NOT set by the operator (--track-width omitted / GUI override
+    # unchecked), so the ceiling may narrow it. FALSE means the caller chose a
+    # width deliberately, which the ceiling must not override (ulx3s routes at
+    # --track-width 0.2 against a 0.292mm channel).
+    if track_width_from_class and impedance is None:
+        try:
+            from list_nets import fine_pitch_track_ceiling as _fptc34
+            from fab_tiers import fab_floor_ladder as _ffl34
+            _ncu34 = len(layers or []) or 4
+            _fabmin34 = min(f.get('track_width', 0.0889)
+                            for f in _ffl34(_ncu34))
+            _tceil34 = _fptc34(input_file, clearance, _fabmin34)
+            # Same marginal guard as the via ceiling: a small clamp buys
+            # nothing for the escape but narrows EVERY net on the board.
+            if (_tceil34 is not None
+                    and (track_width - _tceil34) >= 0.05
+                    and _tceil34 < track_width - 1e-9):
+                print(f"Fine-pitch track ceiling: {track_width}mm track "
+                      f"cannot escape the tightest BGA array; using "
+                      f"{_tceil34:.3f}mm (fab min {_fabmin34:.4f}mm).")
+                track_width = _tceil34
+        except Exception as _e34:
+            print(f"  (fine-pitch track ceiling unavailable: {_e34})")
+
     # #600: cleared at the START of every run so a previous call's verdict can
     # never leak into this one (this is a function attribute, and the GUI calls
     # batch_route repeatedly in one process). main() reads it to skip the
@@ -1736,6 +1831,75 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     # than one "kept as the input had it".
     from fab_notes import via_snapshot as _via_snapshot962
     _input_vias962 = _via_snapshot962(pcb_data.vias, pcb_data)
+
+    # --incremental-from: re-route only the nets a small design edit touched.
+    # Compute the DIRTY net set against the previous routed output, preserve
+    # every clean net's copper, rip only the dirty nets and route them against
+    # the preserved copper. This lives in the SHARED engine (not route.py's
+    # main) so the GUI's incremental_from control reaches it through the same
+    # path -- both fronts call batch_route. A NULL-EDIT (unchanged input)
+    # preserves everything and routes nothing.
+    #
+    # Placement: AFTER the orig snapshot above (so a stripped dirty net's
+    # original copper still reaches the #220/#284 stale-copper removal lists
+    # and the GUI's segments_to_remove/vias_to_remove), and BEFORE net
+    # resolution (so net_names is narrowed to the dirty set before
+    # resolve_net_ids / filter_already_routed see it).
+    if incremental_from:
+        from incremental_routing import compute_dirty_nets
+        from protected_nets import protection_map
+        _prev_pcb = parse_kicad_pcb(incremental_from)
+        _protected = protection_map(_prev_pcb, incremental_from) or {}
+        _dirty, _changed_pads = compute_dirty_nets(
+            pcb_data, _prev_pcb, clearance,
+            routing_layers=list(getattr(pcb_data.board_info, 'copper_layers', None)
+                                or []),
+            protected=_protected)
+        print(f"Incremental vs {incremental_from}: {len(_dirty)} dirty net(s) "
+              f"({len(_changed_pads)} changed pad(s)); "
+              f"protected-excluded: {len([n for n in _dirty if n in _protected])}")
+        if not _dirty:
+            # NULL-EDIT: nothing changed -> preserve the previous routed copper
+            # verbatim. Under return_results (the GUI) there is nothing to route
+            # and no copper to change; report an empty result set.
+            print("Incremental: no dirty nets (NULL-EDIT) -- preserving the "
+                  "previous routed copper verbatim.")
+            if return_results:
+                return 0, 0, 0.0, _empty_results_data()
+            import shutil
+            from copy_board import SIBLING_EXTS
+            shutil.copy2(incremental_from, output_file)
+            _sb, _db = (os.path.splitext(incremental_from)[0],
+                        os.path.splitext(output_file)[0])
+            for _ext in (SIBLING_EXTS if output_file.endswith('.kicad_pcb') else ()):
+                if os.path.isfile(_sb + _ext) and os.path.abspath(_sb) != os.path.abspath(_db):
+                    try:
+                        shutil.copy2(_sb + _ext, _db + _ext)
+                    except OSError:
+                        pass
+            print(f"Wrote {output_file} (unchanged copy of {incremental_from})")
+            return 0, 0, 0.0
+        # Route exactly the dirty set. If the caller ALSO gave an explicit net
+        # scope, intersect so they can restrict further.
+        if net_names and net_names != ['*']:
+            _dirty = [n for n in _dirty if n in set(net_names)]
+        net_names = _dirty
+        # Strip the dirty nets' existing copper IN-MEMORY (like --force-reroute),
+        # so they re-enter the route set and replan from scratch against the
+        # preserved clean copper. The originals were snapshotted into
+        # _orig_seg_by_net/_orig_via_by_net above, so on success the #220/#284
+        # stale strip drops them from the written file / removal lists.
+        _incr_nids = {nid for nid, net in pcb_data.nets.items()
+                      if net.name in set(net_names)}
+        if _incr_nids:
+            pcb_data.segments = [s for s in pcb_data.segments
+                                 if s.net_id not in _incr_nids]
+            pcb_data.vias = [v for v in pcb_data.vias
+                             if v.net_id not in _incr_nids]
+        keep_input_copper = True
+        rip_existing_nets = list(net_names)
+        print(f"Incremental routing {len(net_names)} dirty net(s) against "
+              f"preserved copper: {net_names[:5]}{'...' if len(net_names) > 5 else ''}")
 
     # Layers must be specified - we can't auto-detect which are ground planes
     if layers is None:
@@ -2109,6 +2273,43 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         print(f"Same-net pad via clearance {_snpc581:g}mm (from {_snpc_src}, "
               f"#581): vias stay off same-net pads")
     config = GridRouteConfig(**config_kwargs)
+    # Fine-pitch feasibility gate (round 32). A BGA's inner pads can only
+    # escape between neighbouring pads, so if track_width + 2*clearance
+    # exceeds the tightest BGA channel the track CANNOT fit -- no amount of
+    # search, rip-up or rescue will help. Measured on haasoscope_pro_max_test
+    # (0.8mm-pitch G529, 0.4mm pads, 0.300mm channel): at the default 0.3mm
+    # track the router spent 61868 iterations, routed 0 of 11 single-ended
+    # nets, and left the board with MORE disconnected nets (9) than it
+    # started with (4). At 0.15mm it routed 222 of 223 and left 3. The router
+    # already printed a hint naming the fix; this makes it actionable.
+    try:
+        from routing_common import check_track_width_fits as _ctwf32
+        _fits32, _gap32, _ref32, _name32, _need32 = _ctwf32(
+            pcb_data, config.track_width, config.clearance)
+        if not _fits32:
+            _msg32 = (
+                f"Fine-pitch warning: track {config.track_width:g}mm at "
+                f"clearance {config.clearance:g}mm needs {_need32:.3f}mm but "
+                f"{_ref32} ({_name32}) has a {_gap32:.3f}mm channel between "
+                f"BGA pads -- the track cannot escape. Nets landing on that "
+                f"package will fail. Re-run with --track-width "
+                f"{max(0.05, _gap32 - 2 * config.clearance):.3f} or less "
+                f"(and/or a smaller --clearance).")
+            print(_msg32)
+            _sink32 = globals().get('_SUMMARY_SINK')
+            if _sink32:
+                _sink32[-1]['fine_pitch_warning'] = {
+                    'track_width': config.track_width,
+                    'clearance': config.clearance,
+                    'channel_mm': _gap32,
+                    'reference': _ref32,
+                    'footprint': _name32,
+                    'needed_mm': _need32,
+                    'suggested_track_width': max(
+                        0.05, _gap32 - 2 * config.clearance),
+                }
+    except Exception as _e32:
+        print(f"Fine-pitch check skipped: {_e32}")
     # The in-loop stub-debris trim must treat input copper as read-only in
     # --keep-input-copper runs; the loop only sees config, so carry it there.
     if keep_input_copper:
@@ -2414,6 +2615,11 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                     _scope1166, keep_input_copper)
             _late_orphan_sweep659(pcb_data, output_file, True, _rd659,
                                   None, keep_input_copper, skip_routing)
+            # #1166: the dangling-via sweep too -- One-Air-Max's +3V3 step
+            # was "nothing to route" and shipped its dead via-to-via branch.
+            _late_dangling_via_sweep1166(
+                pcb_data, output_file, True, _rd659,
+                None, keep_input_copper, skip_routing, sweep_scope_ids)
             return 0, 0, 0.0, _rd659
         _write_passthrough_output(input_file, output_file)
         if final_reconcile and not skip_routing:
@@ -2422,6 +2628,9 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                 _scope1166, keep_input_copper)
         _late_orphan_sweep659(pcb_data, output_file, False, None,
                               None, keep_input_copper, skip_routing)
+        _late_dangling_via_sweep1166(
+            pcb_data, output_file, False, None,
+            None, keep_input_copper, skip_routing, sweep_scope_ids)
         return 0, 0, 0.0
 
     # Track all segment layer modifications for file output
@@ -2541,6 +2750,37 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
     elif ordering_strategy == "original":
         print("\nUsing original net order (no sorting)")
+
+    # Phase B Task 2: plan-informed ordering (planner_ordering=True). The CDT
+    # global planner assigns each net a corridor through the multi-layer
+    # capacity graph; nets whose corridors pass through the most-congested /
+    # most-constrained regions are routed FIRST so scarce lanes are claimed
+    # early. Applied AFTER the MPS/inside_out strategy (which handles crossing
+    # minimization) and BEFORE direct-first, so both doctrines compose. The
+    # planner reorders only the nets in this run's scope; nets it could not
+    # plan fall to the end in their current relative order. Default OFF.
+    if (planner_ordering or env_knobs.PLANNER_ORDERING) and net_ids:
+        try:
+            from global_planner.ordering import planner_net_order
+            _ordered = planner_net_order(
+                pcb_data,
+                track_width,
+                clearance,
+                via_size=via_size,
+            )
+            _ordered_ids = {nid for _nm, nid in _ordered}
+            _cur_ids = {nid for _nm, nid in net_ids}
+            # Keep only nets in this run's scope, in planner order; append any
+            # in-scope nets the planner did not cover in their current order.
+            _front = [(nm, nid) for (nm, nid) in _ordered if nid in _cur_ids]
+            _front_ids = {nid for _nm, nid in _front}
+            _rest = [(nm, nid) for (nm, nid) in net_ids if nid not in _front_ids]
+            net_ids = _front + _rest
+            print(f"\nPlanner ordering (Phase B): {len(_front)} net(s) ordered "
+                  f"by planned-corridor congestion; "
+                  f"{len(_rest)} net(s) kept in current order")
+        except Exception as _e:  # pragma: no cover - planner must never break routing
+            print(f"\nPlanner ordering skipped ({_e}); using current order")
 
     # #472 direct-first ordering (KICAD_DIRECT_FIRST=0 disables): nets with a
     # BARE BGA ball (>=2 pads, no attached copper -- the fanout-deferred
@@ -2696,6 +2936,25 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
         apply_plan_escape_fanout(pcb_data, config, _gplan,
                                  single_ended_nets, all_swap_vias,
                                  all_swap_segments, verbose=verbose)
+
+    # Layer-suggestion seam (Phase B 3.3, KICAD_LAYER_SUGGEST=1): run the
+    # Phase B multi-layer planner and stash each net's preferred layer on the
+    # config. The SE loop applies it as a SOFT per-net layer-cost tax (leaving
+    # the suggested layer costs more), so a net vias out only when its corridor
+    # on the suggested layer is genuinely exhausted. NEVER an ordering change
+    # and never a hard constraint -- the ordering experiments' failure mode.
+    # TOP-LEVEL RUNS ONLY (same gate as the #589 plan): the reconcile sub-runs
+    # re-enter with final_reconcile=False and inherit the outer config's map.
+    if env_knobs.LAYER_SUGGEST and final_reconcile and single_ended_nets:
+        try:
+            from global_planner.layer_suggestion import planner_layer_prefs
+            _ls_prefs = planner_layer_prefs(
+                pcb_data, track_width, clearance, via_size=via_size)
+            config._layer_suggestion_prefs = _ls_prefs
+            print(f"Layer suggestion: {len(_ls_prefs)} net(s) got a preferred "
+                  f"layer from the Phase B planner")
+        except Exception as _e:  # pragma: no cover - must never break routing
+            print(f"Layer suggestion skipped ({_e})")
 
     # Build base obstacle map once (excludes all nets we're routing)
     all_net_ids_to_route = [nid for _, nid in net_ids]
@@ -7163,6 +7422,63 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             _RECONCILE_RAISED[0] = True
             print(f"{RED}  final reconciliation pass failed: {_e}{RESET}")
 
+    # POST-RECONCILIATION VIA NUDGE. run_post_route_cleanup (and with it
+    # nudge_grazing_vias) runs BEFORE this block, so every via the
+    # reconciliation sub-run places is never nudged -- and the sub-run passes
+    # final_reconcile=False, so it skips the cleanup pipeline itself. A via
+    # that lands a few um inside a foreign pad's clearance therefore ships as
+    # a DRC violation. Measured on glasgow_revC: /~{CY_RESET} (net 36) was
+    # ripped as a blocker, re-routed PARTIAL, and retried in final
+    # reconciliation, where its Phase-3 tap placed a 0.28mm via at
+    # (73.60, 92.40) overlapping the GND pad U1.41 by 0.020mm -- a real
+    # violation (Pad:GND <-> Via:/~{CY_RESET}) that shipped. A -0.025mm Y
+    # shift clears it, i.e. it is exactly the sub-grid graze the nudge exists
+    # for; the nudge simply never saw the via.
+    #
+    # Scope is the reconciliation sub-run's OWN new vias (the same
+    # "only vias created by this run may move" rule the pass documents -- the
+    # writer re-emits this run's new vias but keeps the input file's text for
+    # pre-existing ones, so moving an input via would silently revert).
+    # Bounded and inert when nothing grazes.
+    if (final_reconcile and not return_results and not skip_routing
+            and not _ckpt_stop and locals().get('_rec_names')):
+        try:
+            from pcb_modification import nudge_grazing_vias as _ngv9
+            # The reconciliation sub-run re-parses the board from disk
+            # (batch_route(output_file, output_file, ...)), so the via objects
+            # in its results are FRESH instances that are not in the outer
+            # pcb_data.vias -- an id()-based scope finds nothing. Re-resolve
+            # them by (net_id, x, y) against the outer board, which is the
+            # board the writer will emit.
+            _rec_keys = set()
+            for _r in results:
+                for _v in (_r.get('new_vias') or []):
+                    _rec_keys.add((_v.net_id, round(_v.x, 4), round(_v.y, 4)))
+            _rec_vias = [v for v in pcb_data.vias
+                         if (v.net_id, round(v.x, 4), round(v.y, 4))
+                         in _rec_keys]
+            if _rec_vias:
+                _nv9, _nn9, _ = _ngv9(
+                    results, pcb_data,
+                    scope_net_ids=None,
+                    clearance=config.clearance,
+                    hole_to_hole=config.hole_to_hole_clearance,
+                    max_shift=config.grid_step,
+                    allowed_via_ids={id(_v) for _v in _rec_vias},
+                    board_edge_clearance=getattr(config,
+                                                 'board_edge_clearance', 0.0),
+                    same_net_pad_clearance=getattr(
+                        config, 'same_net_pad_clearance', -1.0))
+                if _nv9:
+                    print(f"  Post-reconciliation via nudge: moved {_nv9} "
+                          f"grazing via(s) on {_nn9} net(s) by their "
+                          f"sub-grid clearance shortfall (#280)")
+        except Exception as _e9n:
+            print(f"{RED}  post-reconciliation via nudge failed: "
+                  f"{_e9n}{RESET}")
+
+
+
     # #589 post-reconciliation oracle RE-AUDIT (KICAD_FINALIZE_REAUDIT=1,
     # experiment): the finalize's oracle leg audits BEFORE the final
     # reconciliation lays its forced-link/rescue copper WITH RIP AUTHORITY,
@@ -7320,12 +7636,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
     if final_reconcile:
         _oracle_nets984 |= set(getattr(batch_route, '_cap_reweld_nets666',
                                        None) or ())
-    if (final_reconcile and not skip_routing and not _ckpt_stop
-            and _oracle_nets984 and not env_knobs.NO_SOFT_JOINT_BRIDGE):
+    if (_oracle_nets984 and not skip_routing
+            and final_reconcile and not _ckpt_stop
+            and not env_knobs.NO_SOFT_JOINT_BRIDGE):
         _late_soft_joint_bridge984(
             pcb_data, output_file, return_results,
-            locals().get('results_data'), _gui_write_model,
-            _oracle_nets984, config)
+            locals().get('results_data'), _oracle_nets984, config)
 
     # #1063: the strict collapse, ONCE, after every pass that lays copper (the
     # finalize, the oracle legs, the reconciliation laps, the #678 weld) and
@@ -8380,6 +8696,17 @@ For differential pair routing, use route_diff.py:
                              "or checks must still see verbatim - including stubs of nets this "
                              "run FAILED to route. Default: off (issue #84 semantics: dead "
                              "input stubs on in-scope nets are swept).")
+    parser.add_argument("--incremental-from", metavar="PREV_ROUTED.kicad_pcb", default=None,
+                        help="Incremental routing: re-route only the nets a small design edit "
+                             "touched, preserving the previous routed output's copper for every "
+                             "clean net. PREV_ROUTED is a prior routed output of (essentially) "
+                             "this board, with its sibling .kicad_pro. The DIRTY net set is "
+                             "computed as nets whose pads/netlist/positions changed vs that "
+                             "output, plus nets whose preserved copper would now collide with a "
+                             "changed obstacle (exact clearance kernels). KiCad-locked and "
+                             "#521-protected nets are never ripped. The dirty nets are routed "
+                             "against the preserved copper via the shared engine. A NULL-EDIT "
+                             "(unchanged input) preserves everything and routes nothing.")
 
     # Length matching options
     parser.add_argument("--length-match-group", action="append", nargs="+", dest="length_match_groups",
@@ -8488,6 +8815,7 @@ For differential pair routing, use route_diff.py:
                              "net classes are preserved.")
     parser.add_argument("--stats", action="store_true",
                         help="Collect and print A* search statistics for debugging heuristic efficiency")
+    # Pairwise keep-away between net groups (#1146)
 
     from fab_tiers import (add_fab_tier_args, fab_tier_from_args, set_default_fab_tier,
                            enforce_fab_floors, count_copper_layers_in_file)
@@ -8511,6 +8839,9 @@ For differential pair routing, use route_diff.py:
     # negative rail (-12V, -5V) is read as an unknown option and argparse exits
     # 2 before this line's result is ever used.
     args = __import__("cli_nets").pin_dash_digit_values(parser).parse_args()
+    # Was --track-width given explicitly? The fine-pitch track ceiling must
+    # not override a user decision (see the ceiling block below).
+    args._track_width_explicit = args.track_width is not None
     # #439: the PRESENCE of --clearance is the clamp switch. Given -> it is the
     # ceiling: non-Default classes are capped at min(class, --clearance) and the
     # output .kicad_pro clamps them to the routed floor. Omitted -> honor the
@@ -8544,6 +8875,48 @@ For differential pair routing, use route_diff.py:
             print(f"--{_pname.replace('_', '-')} not given; using "
                   f"{'the board Default net-class' if _v is not None else 'the fallback'} "
                   f"{getattr(args, _pname)}mm.")
+    # FINE-PITCH VIA CEILING. A via that cannot thread the board's tightest BGA
+    # array makes every ball on it fail its escape: the run prints "via 0.45mm
+    # is large for 0.80mm pitch ... Try via <= 0.22mm" and then escapes with
+    # ZERO vias, leaving a surface stub that cannot reach an inner layer and
+    # ships as an unrouted net (glasgow /IO_Banks/QB6). Lower the EFFECTIVE via
+    # for the whole run -- clamping only the escape still routes into the
+    # congestion the oversized via created earlier. Inert on every board whose
+    # arrays already fit, and never below the fab floor.
+    try:
+        from list_nets import fine_pitch_via_ceiling
+        from fab_tiers import fab_floor_ladder
+        _ncu = 4
+        try:
+            from kicad_parser import parse_kicad_pcb as _pkp
+            _ncu = len(getattr(_pkp(args.input_file).board_info,
+                               'copper_layers', None) or []) or 4
+        except Exception:
+            pass
+        _fabmin = min(f['via_diameter'] for f in fab_floor_ladder(_ncu))
+        _ceil = fine_pitch_via_ceiling(args.input_file, args.track_width,
+                                       args.clearance, _fabmin)
+        # Only clamp when the requested via is SUBSTANTIALLY too large. A
+        # marginal clamp (0.30 -> 0.25 on haasoscope) buys nothing for the
+        # escape but shrinks every plane-tap and stitching via on the board,
+        # which fragmented GND 2 -> 19 disconnected components. A large gap
+        # (0.45 -> 0.25 on glasgow) is the case where the via genuinely cannot
+        # fit and the escape fails outright.
+        _marginal = (args.via_size - _ceil) < 0.10
+        if _ceil is not None and not _marginal and _ceil < args.via_size - 1e-9:
+            # Applied even when --via-size was given: a via that cannot
+            # physically thread the array is not a preference the router can
+            # honor, it is a guaranteed escape failure. The user's number is
+            # reported so the override is never silent.
+            print(f"Fine-pitch via ceiling: {args.via_size}mm via cannot "
+                  f"thread the tightest BGA array; using {_ceil}mm "
+                  f"(fab min {_fabmin}mm).")
+            args.via_size = _ceil
+            args.via_drill = min(args.via_drill,
+                                 max(_fabmin * 0.6, _ceil - 0.10))
+    except Exception as _e:
+        print(f"  (fine-pitch via ceiling unavailable: {_e})")
+
     # --clearance, when given, is a pure CEILING on EVERY class -- Default included,
     # nothing special. Each net routes at min(its class, ceiling): the base clearance
     # (Default-class nets) is min(Default class, ceiling), and non-Default classes are
@@ -8961,9 +9334,10 @@ For differential pair routing, use route_diff.py:
             print(f"Netclass clearances for {len(_net_clearances_map)} net(s), {_mode} "
                   f"(mm: {_classes}); cross-class max(A,B) respected.")
 
-    # --preview: the engine already supports this -- return_results=True with
-    # an empty output_file routes fully, mutates only the in-memory PCBData
-    # and writes nothing. This just exposes it on the CLI (#459 follow-on).
+    # --incremental-from: re-route only the nets a small design edit touched.
+    # The DIRTY-net computation and copper preservation live in batch_route
+    # itself (shared with the GUI), so this main just forwards the flag.
+    # A NULL-EDIT (unchanged input) preserves everything and routes nothing.
     _preview_out = batch_route(args.input_file,
                 "" if args.preview else args.output_file, net_names,
                 return_results=args.preview,
@@ -8991,6 +9365,7 @@ For differential pair routing, use route_diff.py:
                 clearance=args.clearance,
                 net_clearances=_net_clearances_map,
                 keep_input_copper=args.keep_input_copper,
+                incremental_from=args.incremental_from,
                 smoothing=args.smoothing,
                 via_size=args.via_size,
                 via_drill=args.via_drill,
@@ -9006,6 +9381,9 @@ For differential pair routing, use route_diff.py:
                 bus_attraction_radius=args.bus_attraction_radius,
                 bus_attraction_bonus=args.bus_attraction_bonus,
                 bus_min_nets=args.bus_min_nets,
+                keep_away=args.keep_away,
+                keep_away_free=args.keep_away_free,
+                keep_away_cost=args.keep_away_cost,
                 guide_corridor_enabled=args.guide_corridor,
                 guide_corridor_layer=args.guide_corridor_layer,
                 guide_corridor_spacing=args.guide_corridor_spacing,
@@ -9019,9 +9397,6 @@ For differential pair routing, use route_diff.py:
                 bga_proximity_cost=args.bga_proximity_cost,
                 track_proximity_distance=args.track_proximity_distance,
                 track_proximity_cost=args.track_proximity_cost,
-                keep_away=args.keep_away,
-                keep_away_free=args.keep_away_free,
-                keep_away_cost=args.keep_away_cost,
                 debug_lines=args.debug_lines,
                 verbose=args.verbose,
                 max_rip_up_count=args.max_ripup,
@@ -9136,9 +9511,15 @@ For differential pair routing, use route_diff.py:
                 **drc_fix_kwargs(args))
         except Exception as e:
             print(f"  (skipped DRC-settings fix: {e})")
-        # #521: record this step's protection-worthy nets (matched groups) and
-        # impedance declarations in the output project so later chain steps
-        # refuse to rip the former and redo the latter at the same widths.
+
+    # #521: record this step's protection-worthy nets (matched groups) and
+    # impedance declarations in the output project so later chain steps
+    # refuse to rip the former and redo the latter at the same widths.
+    # Deliberately NOT gated on --no-fix-drc-settings/--skip-routing: protection
+    # recording is independent of DRC-floor fixing -- a step that routes under
+    # --no-fix-drc-settings must still protect its matched groups, or a later
+    # bulk step rips them (#521 carry gap).
+    if args.output_file and os.path.isfile(args.output_file):
         try:
             from protected_nets import (consume_protection_candidates,
                                         consume_impedance_specs,

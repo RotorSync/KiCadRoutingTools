@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace, field
 from typing import List, Dict, Optional, Tuple, Set
 
 from kicad_parser import PCBData, Pad, Via, Segment, pad_is_plated_through
+from net_queries import expand_pad_layers as _expand_pad_layers
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import point_in_pad_rect
 from geometry_utils import closest_point_on_segment
@@ -1512,7 +1513,8 @@ def find_unconnected_plane_pads(
             continue    # #1279: a sense pad joins its net at the join pad only
         if pad_is_plated_through(pad):
             continue
-        if '*.Cu' in pad.layers or any(zl in pad.layers for zl in zone_layers):
+        # #1046: the shared token expansion, so an F&B.Cu pad is seen.
+        if any(zl in _expand_pad_layers(pad.layers, [zl]) for zl in zone_layers):
             continue
         pad_layer = None
         for layer in pad.layers:

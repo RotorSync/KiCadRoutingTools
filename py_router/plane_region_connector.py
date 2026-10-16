@@ -16,6 +16,7 @@ import numpy as np
 
 from kicad_parser import (PCBData, Via, Segment, Pad, POSITION_DECIMALS,
                           pad_drill_circles, pad_is_plated_through)
+from net_queries import expand_pad_layers as _expand_pad_layers
 from routing_config import GridRouteConfig, GridCoord
 from routing_utils import (point_in_pad_rect, pad_rect_halfspan, filter_cells_in_pad_rect,
                            segment_blocked_cells_array)
@@ -95,7 +96,9 @@ def _collect_anchor_points(
     for pad in pcb_data.pads_by_net.get(net_id, []):
         if getattr(pad, 'sense', ''):
             continue    # #1279 (see the vias above)
-        touches_zone = '*.Cu' in pad.layers or any(zl in pad.layers for zl in zone_layers)
+        # #1046: the shared token expansion, so an F&B.Cu pad is seen.
+        touches_zone = any(zl in _expand_pad_layers(pad.layers, [zl])
+                           for zl in zone_layers)
         if not touches_zone:
             continue
         if min_x <= pad.global_x <= max_x and min_y <= pad.global_y <= max_y:
@@ -143,8 +146,10 @@ def _collect_cross_layer_points(
     for pad in pcb_data.pads_by_net.get(net_id, []):
         if getattr(pad, 'sense', ''):
             continue
-        if '*.Cu' in pad.layers:  # Through-hole pad
-            cross_layer_points.append((pad.global_x, pad.global_y, set(routing_layers)))
+        # #1046: the shared token expansion, so an F&B.Cu pad is seen.
+        _pl = _expand_pad_layers(pad.layers, routing_layers)
+        if len(_pl) > 1:  # Through-hole pad (spans more than one copper layer)
+            cross_layer_points.append((pad.global_x, pad.global_y, set(_pl)))
 
     return cross_layer_points
 
@@ -3615,10 +3620,12 @@ def build_base_obstacles(
                 continue
             # Determine which layers this pad is on
             pad_layers_on = []
-            if '*.Cu' in pad.layers:
+            # #1046: the shared token expansion, so an F&B.Cu pad is seen.
+            _exp = _expand_pad_layers(pad.layers, list(layer_map.keys()))
+            if len(_exp) == num_layers:
                 pad_layers_on = list(range(num_layers))
             else:
-                for pl in pad.layers:
+                for pl in _exp:
                     if pl in layer_map:
                         pad_layers_on.append(layer_map[pl])
 

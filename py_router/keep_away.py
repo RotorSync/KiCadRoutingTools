@@ -641,15 +641,31 @@ class _KeepAwayState:
 
     def exempt(self, pcb_data, config, net_ids: Tuple[int, ...],
                radius: float) -> np.ndarray:
-        """Packed (gx, gy) cells within `radius` of the routed net's own pads."""
+        """Packed (layer, gx, gy) cells within `radius` of the routed net's
+        own pads, ON THE LAYERS THOSE PADS OCCUPY.
+
+        The layer matters. A pad on B.Cu must not exempt the band on F.Cu:
+        the aggressor may run on F.Cu straight past a bottom-side pad, and
+        exempting it there silently disables the rule for that whole stretch
+        (measured on sonde_u, where a 3.48 x 1.85 mm B.Cu pad exempted the
+        entire F.Cu band and the rule did nothing while still reporting
+        `nets_in_band: 0`)."""
         key = (net_ids, radius, tuple(_pads_sig(pcb_data, n) for n in net_ids))
         hit = self._exempt.get(key)
         if hit is not None:
             return hit
         coord = GridCoord(config.grid_step)
-        parts = [_pack_xy(_pad_cells(pad, radius, coord))
-                 for n in net_ids for pad in pcb_data.pads_by_net.get(n, [])
-                 if _pad_layers(pad, config.layers)]
+        idx = {L: i for i, L in enumerate(config.layers)}
+        parts = []
+        for n in net_ids:
+            for pad in pcb_data.pads_by_net.get(n, []):
+                xy = _pad_cells(pad, radius, coord)
+                if not len(xy):
+                    continue
+                for L in _pad_layers(pad, config.layers):
+                    li = idx.get(L)
+                    if li is not None:
+                        parts.append(_pack(li, xy[:, 0], xy[:, 1]))
         out = (np.unique(np.concatenate(parts)) if parts
                else np.empty(0, dtype=np.int64))
         if len(self._exempt) >= 256:
@@ -696,9 +712,9 @@ class _KeepAwayState:
 _BITMAP_MAX_CELLS = 64_000_000
 
 
-def _compose(fields: List[np.ndarray], exempt_xy: np.ndarray,
+def _compose(fields: List[np.ndarray], exempt: np.ndarray,
              cost: int) -> Optional[np.ndarray]:
-    """Union of packed field cells minus the exempt (gx, gy) cells, as
+    """Union of packed field cells minus the exempt (layer, gx, gy) cells, as
     unique [layer, gx, gy, cost] rows in sorted order.
 
     Every cell carries the same cost, so the union only has to be unique (sum
@@ -715,12 +731,15 @@ def _compose(fields: List[np.ndarray], exempt_xy: np.ndarray,
     if n_l * w * h <= _BITMAP_MAX_CELLS:
         bm = np.zeros(n_l * w * h, dtype=bool)
         bm[(lay * w + (gx - x0)) * h + (gy - y0)] = True
-        if len(exempt_xy):
-            ex = (exempt_xy >> 24) - x0, (exempt_xy & _COORD_MASK) - y0
-            inside = (ex[0] >= 0) & (ex[0] < w) & (ex[1] >= 0) & (ex[1] < h)
-            flat = ex[0][inside] * h + ex[1][inside]
-            for li in range(n_l):
-                bm[li * w * h + flat] = False
+        if len(exempt):
+            # Per-layer: a pad exempts only the layers it occupies.
+            ex_l = exempt >> 48
+            ex = (exempt >> 24) & _COORD_MASK, exempt & _COORD_MASK
+            ex = ex[0] - x0, ex[1] - y0
+            inside = ((ex[0] >= 0) & (ex[0] < w) & (ex[1] >= 0) & (ex[1] < h)
+                      & (ex_l >= 0) & (ex_l < n_l))
+            flat = (ex_l[inside] * w + ex[0][inside]) * h + ex[1][inside]
+            bm[flat] = False
         nz = np.flatnonzero(bm)
         if not len(nz):
             return None
@@ -728,8 +747,8 @@ def _compose(fields: List[np.ndarray], exempt_xy: np.ndarray,
         lay, gx, gy = nz // (w * h), rem // h + x0, rem % h + y0
     else:
         keys = np.unique(cat)
-        if len(exempt_xy):
-            keys = keys[~np.isin(keys & _XY_MASK, exempt_xy)]
+        if len(exempt):
+            keys = keys[~np.isin(keys, exempt)]
         if not len(keys):
             return None
         lay, gx, gy = keys >> 48, (keys >> 24) & _COORD_MASK, keys & _COORD_MASK

@@ -564,6 +564,59 @@ def preexisting_blocker_hint(blocked_cells, config, pcb_data, net_id,
         prot_txt = ""
     if not names:
         return _ret(prot_txt.lstrip("\n") if prot_txt else "", [])
+    _n2i = {n.name: i for i, n in pcb_data.nets.items() if n.name}
+    # LOAD-BEARING pre-existing copper (2026-10-09, haasoscope chain): the
+    # hint's premise is that pre-existing copper is a WALL the router could
+    # open by ripping. On a board whose earlier step committed a FANOUT it is
+    # the opposite -- that copper is the only path those nets have, so ripping
+    # it destroys the corridor instead of opening one. Measured on the
+    # haasoscope chain: the default leaves 8 unrouted nets (blocking 50);
+    # following this hint with the 16 nets it names gives 14 unrouted
+    # (blocking 156), and with '*' gives 97 (blocking 213). The hint fired 86
+    # times per run and every one of them was advice to make the board worse.
+    #
+    # A net is load-bearing when removing its copper disconnects one of its
+    # OWN pads -- the same test pcb_modification's safe-prune uses. Those nets
+    # are named in PROSE ONLY (never in the returned names, exactly as the
+    # protected list is), because the returned names feed the #103
+    # reconciliation and must stay actionable.
+    lb_txt = ""
+    try:
+        from check_connected import check_net_connectivity
+        _lb = []
+        for _nm in names:
+            _nid = _n2i.get(_nm)
+            if _nid is None:
+                continue
+            _segs = [s for s in pcb_data.segments if s.net_id == _nid]
+            if not _segs:
+                continue
+            _pads = pcb_data.pads_by_net.get(_nid, [])
+            _vias = [v for v in pcb_data.vias if v.net_id == _nid]
+            _zones = [z for z in getattr(pcb_data, 'zones', [])
+                      if getattr(z, 'net_id', None) == _nid]
+            with redirect_stdout(io.StringIO()):
+                _full = check_net_connectivity(
+                    _nid, _segs, _vias, _pads, _zones, pcb_data=pcb_data)
+            if _full.get('disconnected_pads'):
+                continue          # already broken: not this hint's business
+            # Drop the net's copper and see whether its own pads survive.
+            with redirect_stdout(io.StringIO()):
+                _none = check_net_connectivity(
+                    _nid, [], [], _pads, _zones, pcb_data=pcb_data)
+            if _none.get('disconnected_pads'):
+                _lb.append(_nm)
+        if _lb:
+            _lq = ", ".join(repr(n) for n in _lb[:8])
+            _more = (f" (+{len(_lb) - 8} more)" if len(_lb) > 8 else "")
+            lb_txt = (f"\nHint: {len(_lb)} of them are LOAD-BEARING -- "
+                      f"{_lq}{_more} -- their copper is the only path their "
+                      f"own pads have, so ripping it destroys the corridor "
+                      f"rather than opening one. Do NOT pass these to "
+                      f"--rip-existing-nets; the fix is upstream (leave more "
+                      f"room in the earlier step) or a different order.")
+    except Exception:
+        lb_txt = ""
     # #1156: say which of them this run could ALREADY rip. The automatic
     # candidacy (route.py: unprotected, <=30 segments and <=6 vias) and
     # --rip-existing-nets both grant it, and a net the run ripped had it; the
@@ -574,7 +627,6 @@ def preexisting_blocker_hint(blocked_cells, config, pcb_data, net_id,
     # reconciliation, whose authority is a separate decision.
     _auth = set(getattr(pcb_data, '_rip_authority_ids', None) or ())
     _ripped = set((getattr(pcb_data, '_preexisting_rips', None) or {}).keys())
-    _n2i = {n.name: i for i, n in pcb_data.nets.items() if n.name}
     had = [n for n in names if _n2i.get(n) in (_auth | _ripped)]
     outside = [n for n in names if n not in had]
     had_txt = ""
@@ -621,7 +673,7 @@ def preexisting_blocker_hint(blocked_cells, config, pcb_data, net_id,
     if not outside:
         return _ret(f"Hint: the blocking copper belongs to pre-existing "
                     f"net(s) committed by an earlier run/step.{had_txt}"
-                    f"{lock_txt}" + prot_txt, names)
+                    f"{lock_txt}" + prot_txt + lb_txt, names)
     quoted = " ".join(f"'{n}'" for n in outside)
     # The net list appears ONCE, in the retry command -- naming them in the
     # prose as well doubled a hint that already runs to several hundred
@@ -633,7 +685,7 @@ def preexisting_blocker_hint(blocked_cells, config, pcb_data, net_id,
             f"blocker may be any of them, so start with the full set (each "
             f"ripped net is re-routed and the run reports honestly if one "
             f"cannot be), then bisect if you want a minimal rip.{prot_out_txt}"
-            f"{had_txt}{lock_txt}" + prot_txt, names)
+            f"{had_txt}{lock_txt}" + prot_txt + lb_txt, names)
 
 
 def fanout_dropped_ball_hint(pcb_data, config, net_id, net_name=None, *,

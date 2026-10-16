@@ -81,6 +81,57 @@ _SEG_DIST_EXACT = os.environ.get('KICAD_SEG_DIST_EXACT', '0') == '1'
 _SWEEP_CHUNK = 65536
 
 
+def _board_pad_local_max(pcb_data):
+    """Cached board-wide maximum pad local/footprint clearance override (mm).
+
+    A foreign pad's local_clearance above a moving net's base is SUBTRACTED
+    from its effective distance (see _pt_foreign_pad_dist), so a check against
+    `base + w/2` can still fail at a RAW distance up to `base + w/2 + local`.
+    Scan windows must therefore reach at least that far to never miss an
+    obstacle. Pads are static during a route, so this is computed once per
+    board and cached."""
+    cache = getattr(pcb_data, '_board_pad_local_max', None)
+    if cache is not None:
+        return cache
+    mx = 0.0
+    for pads in pcb_data.pads_by_net.values():
+        for p in pads:
+            lc = getattr(p, 'local_clearance', 0.0) or 0.0
+            if lc > mx:
+                mx = lc
+    pcb_data._board_pad_local_max = mx
+    return mx
+
+
+def _scan_window(pcb_data, threshold, net_clearances=None, track_clearances=None):
+    """Per-call effective scan window for a clearance check against foreign
+    copper: the largest distance at which the check could still fail.
+
+    A caller's check `dist >= threshold` (threshold = own clearance + w/2, or
+    the NPTH floor + w/2) fails when the ADJUSTED distance drops below it, and
+    each foreign object's netclass/pad-local EXCESS over the moving net's base
+    is folded into its adjusted distance. So a check can fail at a raw distance
+    up to `threshold + max_excess`. This returns that bound -- never smaller
+    than `threshold` -- so the numpy kernels skip every obstacle that cannot
+    affect the result while never missing one that could.
+
+    `net_clearances` (#436, net_id -> class clearance mm) bounds the netclass
+    excess term; `track_clearances` (#549, {obstacle_net_id: mm}) bounds the
+    seg-vs-seg track-rule term; pad-local overrides are bounded by the cached
+    board maximum.
+    """
+    cap = _board_pad_local_max(pcb_data)
+    if net_clearances:
+        m = max(net_clearances.values()) if net_clearances else 0.0
+        if m > cap:
+            cap = m
+    if track_clearances:
+        m = max(track_clearances.values()) if track_clearances else 0.0
+        if m > cap:
+            cap = m
+    return threshold + cap
+
+
 def _pad_corner_radius(pad):
     """Corner radius that turns a pad's local rect (half_x, half_y) into an
     accurate rounded-rect model for the foreign-pad distance kernels:
@@ -187,7 +238,8 @@ def _foreign_pad_arrays(pcb_data, layer):
 
 
 def _custom_pad_min_dist(custom, net_id, pts, base_clearance=None,
-                         net_clearances=None):
+                         net_clearances=None,
+                         window=_FOREIGN_PAD_WINDOW):
     """Exact min edge distance from sample points to the CUSTOM pads of other
     nets (check_drc.point_to_pad_distance -- the model kicad-cli agrees with to
     ~0.1um). Windowed by each pad's bbox + _FOREIGN_PAD_WINDOW; same
@@ -196,7 +248,7 @@ def _custom_pad_min_dist(custom, net_id, pts, base_clearance=None,
     if not custom:
         return 1e9
     from check_drc import point_to_pad_distance
-    R = _FOREIGN_PAD_WINDOW
+    R = window
     best = 1e9
     for nid, pad in custom:
         if nid == net_id:
@@ -249,32 +301,38 @@ def _custom_pad_min_dist(custom, net_id, pts, base_clearance=None,
 
 
 def _pt_foreign_pad_dist(pcb_data, net_id, x, y, layer, base_clearance=None,
-                         net_clearances=None):
+                         net_clearances=None, window=_FOREIGN_PAD_WINDOW):
     """Min edge distance from point (x,y) on `layer` to any pad of a DIFFERENT net.
     The pad is modelled as a rounded rect (accurate for circle/oval/roundrect,
     exact rect at corner_r=0), so a round BGA ball is not over-approximated by its
-    bounding-box corner. Vectorized + windowed (see _FOREIGN_PAD_WINDOW); exact
-    for any distance within the window, which is all the callers ever look at.
+    bounding-box corner. Vectorized + windowed (see `window`); exact for any
+    distance within the window, which is all the callers ever look at.
 
     `base_clearance` (#326 B6): the clearance the CALLER will compare against
     (its config.clearance). When given, each pad's local/footprint clearance
     override above that base is SUBTRACTED from its distance, so the caller's
     unchanged `dist >= base + X` threshold enforces the pad's own requirement
-    (an "effective distance"). Overrides are bounded well below the 5mm
-    window, so windowing stays exact.
+    (an "effective distance"). Overrides are bounded well below the window, so
+    windowing stays exact.
 
     `net_clearances` (#436, net_id -> class clearance mm): folds each foreign
     pad's netclass EXCESS over `base_clearance` into the effective distance the
     same way local_clearance is (whichever is larger wins), so a caller check
     `dist >= base_clearance + w/2` enforces KiCad's pairwise max(base, classF)
-    against a pad in a wider (e.g. controlled-impedance) class. Inert when None."""
+    against a pad in a wider (e.g. controlled-impedance) class. Inert when None.
+
+    `window` (mm): the scan radius -- the largest distance at which a caller's
+    check could still fail. Callers pass a per-call effective window
+    (clearance + w/2 + max relevant obstacle half-width / netclass excess) so
+    the numpy kernels skip the bulk of the board's pads; the default keeps the
+    historical generous 5mm for callers that don't pass one."""
     nids, cx, cy, hx, hy, cr, rc, rs, ex, ey, plc, custom = \
         _foreign_pad_arrays(pcb_data, layer)
     best_custom = _custom_pad_min_dist(custom, net_id, ((x, y),), base_clearance,
                                        net_clearances)
     if cx.size == 0:
         return best_custom
-    R = _FOREIGN_PAD_WINDOW
+    R = window
     # Expand the window by each pad's own half-extent (global axes, so tilted
     # pads window by their true bbox): a large pad's EDGE can be within R even
     # when its centre is past R. Then min edge distance is exact for anything
@@ -303,16 +361,29 @@ def _pt_foreign_pad_dist(pcb_data, net_id, x, y, layer, base_clearance=None,
 
 
 def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                          base_clearance=None, net_clearances=None):
-    """Min foreign-pad edge distance sampled along a (short, terminal) segment.
+                          base_clearance=None, net_clearances=None,
+                          window=_FOREIGN_PAD_WINDOW):
+    """Min foreign-pad edge distance from a (short, terminal) segment -- EXACT.
     Pads are modelled as rounded rects (corner_r), so round/oval/roundrect pads --
     e.g. BGA balls -- use their true outline, not the bounding-box corner that
     manufactures phantom grazes (#315). Vectorized: windows pads to the segment's
-    bbox + margin, then evaluates ALL sample points against them in one matrix op.
+    bbox + margin, then computes the exact min edge distance from the segment to
+    each windowed pad in one matrix op (no sampling -- see below).
     `base_clearance` (#326 B6): see _pt_foreign_pad_dist -- subtracts each pad's
     local-clearance excess so unchanged caller thresholds honor overrides.
     `net_clearances` (#436): see _pt_foreign_pad_dist -- also folds each foreign
-    pad's netclass excess so cross-class pad grazes are enforced."""
+    pad's netclass excess so cross-class pad grazes are enforced.
+    `window` (mm): per-call scan radius (see _pt_foreign_pad_dist).
+
+    Exactness: the old kernel SAMPLED the segment at 0.02mm pitch and took the
+    min rounded-rect SDF over the samples. Sampling can MISS a narrow violation
+    that falls between samples; exact geometry cannot. This computes the true
+    min over the whole segment: rotate the segment into each pad's LOCAL frame
+    (R(-rot); identity for axis-aligned pads), where the inner rect (half-extents
+    shrunk by corner_r) is axis-aligned. The min distance from a segment to a
+    rectangle is the min over its 4 edges of segment-to-segment distance (0 when
+    the segment crosses an edge or lies inside), exact for degenerate inner rects
+    too (circle -> point, oval -> capsule axis); subtract corner_r."""
     nids, cx, cy, hx, hy, cr, rc, rs, ex, ey, plc, custom = \
         _foreign_pad_arrays(pcb_data, layer)
     n = max(2, int(math.hypot(x2 - x1, y2 - y1) / 0.02) + 1)
@@ -323,10 +394,10 @@ def _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
         custom, net_id, list(zip(sx, sy)), base_clearance, net_clearances)
     if cx.size == 0:
         return best_custom
-    R = _FOREIGN_PAD_WINDOW
+    R = window
     # Pad bbox (centre +/- global half-extent, true bbox for tilted pads) must
     # reach within R of the segment bbox; a pad excluded here is > R from every
-    # sample point on the segment.
+    # point on the segment.
     near = ((cx + ex >= min(x1, x2) - R) & (cx - ex <= max(x1, x2) + R) &
             (cy + ey >= min(y1, y2) - R) & (cy - ey <= max(y1, y2) + R) & (nids != net_id))
     if not near.any():
@@ -511,13 +582,13 @@ def _foreign_seg_bboxes(pcb_data, layer, validated=False):
 
 def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                           net_clearances=None, base_clearance=0.0,
-                          track_clearances=None):
+                          track_clearances=None, window=_FOREIGN_PAD_WINDOW):
     """Min edge distance from a (short, terminal) segment to any OTHER-net segment or
     via on `layer` -- the segment analogue of _seg_foreign_pad_dist. Distance is from
-    the terminal centreline to the foreign copper EDGE (point-to-segment distance to
-    the foreign centreline minus the foreign half-width), sampled along the terminal
-    and vectorized over windowed foreign segments. A negative result (centreline
-    inside foreign copper) is returned as-is so the caller necks to the floor.
+    the terminal centreline to the foreign copper EDGE (true segment-to-segment
+    distance to the foreign centreline minus the foreign half-width), EXACT -- no
+    sampling. A negative result (centreline inside foreign copper) is returned as-is
+    so the caller necks to the floor.
 
     #436: when `net_clearances` (net_id -> class clearance mm) is given, each
     foreign segment's netclass EXCESS over `base_clearance` (max(0, classF -
@@ -530,7 +601,14 @@ def _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
     folds the SAME way, raise-only on top of the class value -- this channel is
     seg-vs-seg ONLY, which is exactly what this helper measures, so a caller
     passing it here must NOT pass it to the pad/via helpers (KiCad's
-    Type=='track' binds tracks to tracks). Inert when the map is empty."""
+    Type=='track' binds tracks to tracks). Inert when the map is empty.
+
+    Exactness: the old kernel SAMPLED the terminal at 0.02mm pitch and took the
+    min point-to-segment distance over the samples. Sampling can MISS a narrow
+    violation that falls between samples; exact geometry cannot. This computes
+    the true min over the whole segment via _seg_capsule_axis_dist (min of the
+    four endpoint-to-other-segment distances, 0 on proper crossing), then
+    subtracts each foreign half-width."""
     nid, fax, fay, fbx, fby, fhw = _foreign_seg_arrays(pcb_data, layer)
     if nid.size == 0:
         return 1e9
@@ -630,16 +708,17 @@ def _foreign_via_arrays(pcb_data):
 
 
 def _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                          net_clearances=None, base_clearance=0.0):
+                          net_clearances=None, base_clearance=0.0,
+                          window=_FOREIGN_PAD_WINDOW):
     """Min edge distance from a segment to any OTHER-net VIA (body), exact point-to-
     segment minus via radius. The via analogue of _seg_foreign_pad_dist; a negative
     result (centreline inside the via) is returned as-is. #436: `net_clearances`
     subtracts each foreign via's netclass excess over `base_clearance` (see
-    _seg_foreign_seg_dist)."""
+    _seg_foreign_seg_dist). `window` (mm): per-call scan radius."""
     nids, cx, cy, rad = _foreign_via_arrays(pcb_data)
     if cx.size == 0:
         return 1e9
-    R = _FOREIGN_PAD_WINDOW
+    R = window
     mx, my = (x1 + x2) / 2.0, (y1 + y2) / 2.0
     near = ((np.abs(cx - mx) <= R + abs(x2 - x1) / 2.0 + rad) &
             (np.abs(cy - my) <= R + abs(y2 - y1) / 2.0 + rad) & (nids != net_id))
@@ -727,7 +806,7 @@ def _foreign_hole_capsules(pcb_data):
 
 
 def _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                           base_clearance=None):
+                           window=_FOREIGN_PAD_WINDOW, base_clearance=None):
     """Min edge distance from a segment to any OTHER-net NPTH drill hole (the
     hole analogue of _seg_foreign_via_dist). Exact segment-to-capsule distance
     minus the hole radius; a negative result (segment over the hole) is returned
@@ -744,7 +823,7 @@ def _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
     nid, hax, hay, hbx, hby, hr, hlc = _foreign_hole_capsules(pcb_data)
     if nid.size == 0:
         return 1e9
-    R = _FOREIGN_PAD_WINDOW
+    R = window
     hminx = np.minimum(hax, hbx) - hr; hmaxx = np.maximum(hax, hbx) + hr
     hminy = np.minimum(hay, hby) - hr; hmaxy = np.maximum(hay, hby) + hr
     near = ((hmaxx >= min(x1, x2) - R) & (hminx <= max(x1, x2) + R) &
@@ -1000,8 +1079,10 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
         # #498: a .kicad_dru layer rule replaces the pair clearance on s.layer.
         own_l = (config.layer_clearance(s.layer, own)
                  if hasattr(config, 'layer_clearance') else own)
+        win = _scan_window(pcb_data, own_l + s.width / 2.0, nc)
         d = min(_seg_foreign_pad_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
-                                      base_clearance=own_l, net_clearances=nc),
+                                      base_clearance=own_l, net_clearances=nc,
+                                      window=win),
                 _seg_foreign_seg_dist(pcb_data, net_id, s.start_x, s.start_y, s.end_x, s.end_y, s.layer,
                                       net_clearances=nc, base_clearance=own_l))
         # #1279: the net's own protected sense copper is foreign here too,
@@ -1021,7 +1102,8 @@ def _neck_terminal_grazes(segments, term_pts, pcb_data, net_id, config, floor=No
             # centreline within floor/2 of a foreign copper EDGE overlaps it
             # at any emittable width -- a physical short, not a graze.
             d_raw = min(_seg_foreign_seg_dist(pcb_data, net_id, s.start_x,
-                                              s.start_y, s.end_x, s.end_y, s.layer),
+                                              s.start_y, s.end_x, s.end_y, s.layer,
+                                              window=win),
                         _sense_d)
             if d_raw < floor / 2.0 - 1e-6:
                 hard.append((s, d_raw, None))
@@ -1530,7 +1612,7 @@ def _dynamic_iterations(config: 'GridRouteConfig') -> Tuple[int, dict]:
     if not env_knobs.DYNAMIC_ITERATIONS or config.max_iterations <= 10_000:
         return config.max_iterations, {}
     base = min(config.max_iterations, env_knobs.DYNAMIC_ITERATIONS_CLAMP)
-    kwargs = {'max_iterations_ceiling': DYNAMIC_ITERATIONS_CEILING}
+    kwargs = {'max_iterations_ceiling': env_knobs.DYNAMIC_ITERATIONS_CEILING}
     # Quantum/grace dials (#529 A/B): only pass when non-default (they
     # postdate the ceiling kwarg; older binaries lack them).
     cells = env_knobs.DYNAMIC_ITERATIONS_QUANTUM_CELLS
@@ -1540,6 +1622,17 @@ def _dynamic_iterations(config: 'GridRouteConfig') -> Tuple[int, dict]:
         kwargs['quantum_pct'] = pct
     if env_knobs.DYNAMIC_ITERATIONS_GRACE > 0:
         kwargs['grace_tranches'] = env_knobs.DYNAMIC_ITERATIONS_GRACE
+    # C2 fruitless-cap: only pass when non-zero (postdates the ceiling
+    # kwarg; older binaries lack it).
+    if env_knobs.DYNAMIC_ITERATIONS_FRUITLESS_PCT > 0.0:
+        kwargs['fruitless_pct'] = env_knobs.DYNAMIC_ITERATIONS_FRUITLESS_PCT
+    # Lane A adaptive fruitless cap (rate-of-improvement rule): only pass when
+    # the window is non-zero (postdates the fruitless kwarg; older binaries
+    # lack it). Default OFF -- the gates decide whether it becomes the default.
+    if env_knobs.DYNAMIC_ITERATIONS_RATE_WINDOW > 0:
+        kwargs['rate_window'] = env_knobs.DYNAMIC_ITERATIONS_RATE_WINDOW
+        kwargs['rate_cells'] = env_knobs.DYNAMIC_ITERATIONS_RATE_CELLS
+        kwargs['rate_pct'] = env_knobs.DYNAMIC_ITERATIONS_RATE_PCT
     return base, kwargs
 
 
@@ -2400,6 +2493,31 @@ def _route_net_with_obstacles_impl(pcb_data: PCBData, net_id: int, config: GridR
             'iterations_backward': bwd_iters,
         }
 
+    # Same-net drill hole-to-hole gate (#468 doctrine, writer-gap findings
+    # 2026-09-01): the A* prices no spacing between the path own vias or
+    # against the net committed barrels (same-net copper is deliberately
+    # not an obstacle; the hole-to-hole floor is net-blind). Reject like the
+    # #157 short gate above so callers fall to their next option. Plan
+    # probes are hints, never shipped copper (#589) -- exempt.
+    if not config.plan_probe:
+        _h2h_se = _same_net_via_drill_pairs(
+            new_vias, [_bv for _bv in pcb_data.vias if _bv.net_id == net_id],
+            config)
+        if _h2h_se:
+            _bv, _bo, _bd, _bneed = _h2h_se[0]
+            print(f"  {YELLOW}same-net via pair would violate drill "
+                  f"hole-to-hole: ({_bv.x:.2f},{_bv.y:.2f}) {_bd:.3f}mm from "
+                  f"({_bo.x:.2f},{_bo.y:.2f}), need {_bneed:.3f}mm -- "
+                  f"rejecting the route rather than shipping it{RESET}")
+            return {
+                'failed': True,
+                'iterations': total_iterations,
+                'blocked_cells_forward': [],
+                'blocked_cells_backward': [],
+                'iterations_forward': fwd_iters,
+                'iterations_backward': bwd_iters,
+            }
+
     # Fab-floor via dropped inside a boxed source/target pad to unblock this route
     # (issue #189); connects the inner-layer path end to the pad by copper overlap.
     new_vias = list(new_vias) + unblock_vias
@@ -2730,7 +2848,7 @@ def _edge_span_mm(sources, targets, grid_step):
 
 
 def _place_shrunk_via_in_pad(pad_obj, obstacles, config, pcb_data, net_id,
-                             coord, layer_names):
+                             coord, layer_names, same_net_inprogress_vias=None):
     """FAILURE-ONLY memo over the #189 in-pad via placement (2026-08-14
     profiling: 2,693 attempts x a windowed plane-map build each, ~95s --
     the same boxed pads re-fail across rescue rungs and rounds).
@@ -2762,13 +2880,16 @@ def _place_shrunk_via_in_pad(pad_obj, obstacles, config, pcb_data, net_id,
         if _mkey in _memo:
             return None
     r = _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data,
-                                      net_id, coord, layer_names)
+                                      net_id, coord, layer_names,
+                                      same_net_inprogress_vias=same_net_inprogress_vias)
     if r is None and _memo is not None:
         _memo.add(_mkey)
     return r
 
 
-def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id, coord, layer_names):
+def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
+                                  coord, layer_names,
+                                  same_net_inprogress_vias=None):
     """Issue #189: drop a DRC-legal fab-floor via INSIDE a boxed-in SMD pad so a
     stuck A* can reach the pad on an inner layer. Returns
     (Via, (gx, gy), pad_layer_idx, stub_segments) or None; stub_segments is
@@ -2852,6 +2973,20 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id, 
     # drilled straight through a pending foreign track (#310, snapdragon
     # ETH_ISOLATEB via on PCIE1_WAKE_N In2.Cu).
     inflight_vias, inflight_segments = inflight_copper_dicts(pcb_data)
+    # hw sweep 2026-08-31 finding 5: earlier tap edges of THIS net place vias that are not yet in
+    # pcb_data (they live in route_multipoint_taps' all_vias) and not in any
+    # inflight window -- so try_tap_pad's local via obstacle map never sees
+    # them and can drop a #189 unblock via within hole-to-hole of one (the
+    # VIN_PROT-family same-net drill spacing DRC: /~{ALERT} vias at (76.2,90.3)
+    # and (75.915,90.3), 0.285mm apart vs 0.4mm needed). Thread them in as
+    # extra_vias so the local map blocks cells within hole-to-hole of them.
+    if same_net_inprogress_vias:
+        _snv = [{'x': v.x, 'y': v.y, 'size': v.size,
+                 'drill': getattr(v, 'drill', 0) or 0,
+                 'layers': list(getattr(v, 'layers', ['F.Cu', 'B.Cu'])),
+                 'net_id': v.net_id}
+                for v in same_net_inprogress_vias]
+        inflight_vias = list(inflight_vias or []) + _snv
     ncu = len([l for l in layer_names if l.endswith('.Cu')]) or 2
     # Forced last-resort via sizes, largest first: the configured via, then the
     # rungs the escalation policy allows (nominal floor, then any escalation
@@ -3074,7 +3209,7 @@ def _register_unblock_via(obstacles, vgx, vgy, layer_names):
 def _route_with_via_unblock(router, obstacles, config, sources, targets, track_margin,
                             pcb_data, net_id, print_prefix="",
                             direction_labels=("forward", "backward"), single_direction=False,
-                            waypoints=None):
+                            waypoints=None, same_net_inprogress_vias=None):
     """_route_main_connection plus a via-in-pad unblock (issue #189), generic over
     single-ended, multipoint-main and tap routes.
 
@@ -3145,7 +3280,9 @@ def _route_with_via_unblock(router, obstacles, config, sources, targets, track_m
             print(f"      UNBLOCK: bwd stuck ({bwd_i}<{lim}), target pad="
                   f"{pad.component_ref}.{pad.pad_number}" if pad else
                   f"      UNBLOCK: bwd stuck ({bwd_i}<{lim}), NO pad at targets")
-        r = (_place_shrunk_via_in_pad(pad, obstacles, config, pcb_data, net_id, coord, layer_names)
+        r = (_place_shrunk_via_in_pad(pad, obstacles, config, pcb_data, net_id, coord,
+                                      layer_names,
+                                      same_net_inprogress_vias=same_net_inprogress_vias)
              if pad is not None else None)
         if _dbg and pad is not None:
             print(f"      UNBLOCK: placement {'OK ' + str(r[0]) if r else 'DECLINED'}")
@@ -3157,7 +3294,9 @@ def _route_with_via_unblock(router, obstacles, config, sources, targets, track_m
     # forward probe (from sources) exhausted -> the SOURCE pad is boxed
     if fwd_i and fwd_i < lim:
         pad = _net_pad_near(pcb_data, net_id, sources, coord)
-        r = (_place_shrunk_via_in_pad(pad, obstacles, config, pcb_data, net_id, coord, layer_names)
+        r = (_place_shrunk_via_in_pad(pad, obstacles, config, pcb_data, net_id, coord,
+                                      layer_names,
+                                      same_net_inprogress_vias=same_net_inprogress_vias)
              if pad is not None else None)
         if r is not None:
             via, (vgx, vgy), pli, stub_segs = r
@@ -3201,7 +3340,8 @@ def _route_with_via_unblock(router, obstacles, config, sources, targets, track_m
         if side_cells is not None:
             for pad2 in _net_pads_near(pcb_data, net_id, side_cells, coord):
                 r2 = _place_shrunk_via_in_pad(pad2, obstacles, config, pcb_data,
-                                              net_id, coord, layer_names)
+                                              net_id, coord, layer_names,
+                                              same_net_inprogress_vias=same_net_inprogress_vias)
                 if _dbg:
                     print(f"      UNBLOCK rung2: {'source' if is_source else 'target'} "
                           f"pad {pad2.component_ref}.{pad2.pad_number} -> "
@@ -4726,6 +4866,23 @@ def _route_multipoint_main_impl(
     vias = list(vias) + main_unblock_vias
     segments = list(segments) + main_unblock_segments
 
+    # Same-net drill hole-to-hole gate (#468 doctrine, writer-gap findings
+    # 2026-09-01): the path own vias and the net committed barrels are
+    # unpriced by the A* (same-net copper is deliberately not an obstacle,
+    # but the hole-to-hole floor is net-blind). Decline the edge like the
+    # terminal-bridge gate above -- Phase 3 island machinery retries it
+    # with its own gate (which blocks the cell and re-asks) rather than
+    # shipping a fab defect.
+    _h2h_p1 = _same_net_via_drill_pairs(
+        vias, [_bv for _bv in pcb_data.vias if _bv.net_id == net_id], config)
+    if _h2h_p1:
+        _bv, _bo, _bd, _bneed = _h2h_p1[0]
+        print(f"  {YELLOW}Phase 1 same-net via pair would violate drill "
+              f"hole-to-hole: ({_bv.x:.2f},{_bv.y:.2f}) {_bd:.3f}mm from "
+              f"({_bo.x:.2f},{_bo.y:.2f}), need {_bneed:.3f}mm -- failing "
+              f"the edge rather than shipping it{RESET}")
+        return {'failed': True, 'iterations': total_iterations}
+
     print(f"  Phase 1 routed in {total_iterations} iterations, {len(segments)} segments")
     _draw_at_own_via(vias, pcb_data, net_id, config, obstacles)
 
@@ -4933,6 +5090,10 @@ def _route_multipoint_taps_impl(
     # power trunks on forbidden layers. Same soft override as the loop.
     from global_plan import power_layer_config
     config = power_layer_config(config, config, net_id)
+    # Layer-suggestion seam (Phase B 3.3): same soft per-net layer-cost tax
+    # as the SE loop, so tap edges also prefer the plan's suggested layer.
+    from global_planner.layer_suggestion import apply_layer_suggestion
+    config = apply_layer_suggestion(config, config, net_id)
 
     pad_info = main_result['multipoint_pad_info']
     routed_indices = set(main_result['routed_pad_indices'])
@@ -5083,6 +5244,7 @@ def _route_multipoint_taps_impl(
     edges_routed = 0
     failed_edges = set()  # Track edges that failed to route
     failed_edge_blocking = {}  # edge_key -> (blocked_cells, tgt_xy, {'fwd','bwd','extra'} dir split)
+    _h2h_declines = {}  # edge_key -> same-net drill-gate retries (#468 gate below)
     fallback_attempted = set()  # Pads attempted directly after their MST edge chain failed
     max_passes = len(remaining_edges) * 2 + len(pad_info)  # Safety limit
 
@@ -5304,7 +5466,8 @@ def _route_multipoint_taps_impl(
              unblock_segments) = _route_with_via_unblock(
                 router, obstacles, config, sources, targets, track_margin,
                 pcb_data, net_id, print_prefix="      ", direction_labels=("forward", "backward"),
-                waypoints=waypoint_buckets.get(frozenset((src_idx, tgt_idx)), [])
+                waypoints=waypoint_buckets.get(frozenset((src_idx, tgt_idx)), []),
+                same_net_inprogress_vias=all_vias
             )
 
             if path is None:
@@ -5487,6 +5650,46 @@ def _route_multipoint_taps_impl(
         # edge (issue #189) -- it connects the inner-layer path end to the pad by
         # copper overlap, no extra trace needed. A #535 off-pad escape via
         # instead ships its pad->via stub alongside.
+        # Same-net drill hole-to-hole gate (#468 doctrine, writer-gap findings
+        # 2026-09-01): nothing prices the spacing between a path own vias or
+        # against the net committed barrels (same-net copper is deliberately
+        # not an A* obstacle, but the hole-to-hole floor is net-blind).
+        # Exact-check the emitted vias; on a violation block the offending
+        # cell and RETRY the edge -- the block forces the next search to
+        # space its transitions -- and DECLINE the edge after repeated
+        # violations rather than ship a fab defect.
+        _h2h_bad = _same_net_via_drill_pairs(
+            vias, all_vias + [_bv for _bv in pcb_data.vias
+                              if _bv.net_id == net_id], config)
+        if _h2h_bad:
+            edge_key = (min(src_idx, tgt_idx), max(src_idx, tgt_idx))
+            _n_dec = _h2h_declines.get(edge_key, 0) + 1
+            _h2h_declines[edge_key] = _n_dec
+            for _bv, _bo, _bd, _bneed in _h2h_bad:
+                _bgx, _bgy = coord.to_grid(_bv.x, _bv.y)
+                obstacles.add_blocked_via(_bgx, _bgy)
+                if _small_rung_on:
+                    obstacles.add_blocked_via_small(_bgx, _bgy)
+                if _ring_cells is not None:
+                    _ring_cells.append((_bgx, _bgy))
+            _bv, _bo, _bd, _bneed = _h2h_bad[0]
+            _act = ('retrying the edge with the cell blocked'
+                    if _n_dec <= 2 else 'declining the edge')
+            print(f"      {YELLOW}same-net via pair would violate drill "
+                  f"hole-to-hole: ({_bv.x:.2f},{_bv.y:.2f}) {_bd:.3f}mm from "
+                  f"({_bo.x:.2f},{_bo.y:.2f}), need {_bneed:.3f}mm -- "
+                  f"{_act}{RESET}")
+            if _n_dec <= 2:
+                continue  # neither routed nor failed: same edge re-selected
+            failed_edges.add(edge_key)
+            blocked_cells = list(blocked_cells) + _via_conflict_extra
+            if blocked_cells:
+                failed_edge_blocking[edge_key] = (
+                    blocked_cells, (tgt_x, tgt_y),
+                    {'fwd': list(forward_blocked),
+                     'bwd': list(backward_blocked),
+                     'extra': list(_via_conflict_extra)})
+            continue
         vias = list(vias) + unblock_vias
         segments = list(segments) + unblock_segments
         # A tap edge that launches from an off-grid tap point an earlier edge
@@ -6247,3 +6450,35 @@ def _apply_neckdown_widths(segments, config: GridRouteConfig, net_id: int,
             pieces = head + pieces[1:]
         tapered.extend(pieces)
     return tapered
+
+def _same_net_via_drill_pairs(new_vias, other_vias, config):
+    """Same-net via pairs among/against `new_vias` violating the fab drill
+    hole-to-hole floor: [(new_via, other_via, dist_mm, need_mm), ...].
+
+    KiCad's hole-to-hole rule is net-independent, but the A* deliberately
+    does not price same-net copper -- so nothing spaces a path's own vias
+    (a dive under an obstacle that pops back up 1-2 cells later), and the
+    writer-gap findings 2026-09-01 measured shipped pairs (carrier GNDA
+    0.224mm apart vs 0.40 needed). `new_vias` are checked against
+    `other_vias` AND against each other, earlier-first, so for an own-path
+    pair the SECOND via is the reported new_via (the one to block/decline).
+    Coincident barrels (< 1um) are the reuse/stacked case, handled by via
+    dedup -- exempt here."""
+    h2h = getattr(config, 'hole_to_hole_clearance', 0.0) or 0.0
+    if h2h <= 0 or not new_vias:
+        return []
+    out = []
+    pool = list(other_vias)
+    for v in new_vias:
+        for o in pool:
+            if o.net_id != v.net_id or o is v:
+                continue
+            d = math.hypot(o.x - v.x, o.y - v.y)
+            if d < 1e-6:
+                continue
+            need = ((getattr(v, 'drill', 0) or config.via_drill) / 2.0
+                    + (getattr(o, 'drill', 0) or config.via_drill) / 2.0 + h2h)
+            if d < need:
+                out.append((v, o, d, need))
+        pool.append(v)
+    return out

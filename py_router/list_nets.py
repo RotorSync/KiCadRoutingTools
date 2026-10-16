@@ -312,6 +312,141 @@ def board_default_netclass_clearance(pcb_path, design_rules=None):
     return board_default_netclass_param(pcb_path, 'clearance', design_rules)
 
 
+def fine_pitch_via_ceiling(pcb_path, track_width, clearance, fab_min_via):
+    """Largest via that still threads the TIGHTEST fine-pitch BGA array on the
+    board (mm), or ``None`` when no array is tight enough to matter.
+
+    A via must fit between two neighbouring balls with a track's worth of room
+    on each side: ``via <= pitch - 2*track - 2*clearance``. When the requested
+    via is larger, the escape engines cannot place it at all and every ball on
+    that array silently fails -- glasgow's U30 (0.80mm pitch) printed "via
+    0.45mm is large for 0.80mm pitch ... Try via <= 0.22mm" and then escaped
+    with ZERO vias, leaving a surface stub that cannot reach an inner layer and
+    shipping as an unrouted net (/IO_Banks/QB6).
+
+    Returns the ceiling floored at ``fab_min_via`` (a via below the fab floor is
+    unmanufacturable, so the best legal size is the larger of the two), or
+    ``None`` when every array already fits the requested via. Callers use this
+    to lower the EFFECTIVE via for the whole run, which is what actually fixes
+    the class: an escape-only clamp still routes into the congestion the
+    oversized via created earlier.
+
+    ONLY genuine BGA arrays count. ``analyze_bga_grid`` happily returns a grid
+    for any pad cluster, and a DFN/QFN's thermal-pad-to-pin gap reads as a
+    0.10mm "pitch" -- glasgow's U8/U36 (DFN-6, 0.65mm) did exactly that and
+    dragged the whole board to a 0.25mm via it did not need. A real ball array
+    is a 2-D lattice: at least 3 distinct rows AND 3 distinct columns, with a
+    pitch no finer than 0.2mm (the same floor ``_COORD_TOL`` assumes).
+    """
+    try:
+        from kicad_parser import parse_kicad_pcb
+        from bga_fanout.grid import analyze_bga_grid
+    except Exception:
+        return None
+    try:
+        pcb = parse_kicad_pcb(pcb_path)
+    except Exception:
+        return None
+    tightest = None
+    for fp in pcb.footprints.values():
+        if len(fp.pads) < 12:
+            continue
+        try:
+            g = analyze_bga_grid(fp)
+        except Exception:
+            continue
+        if g is None:
+            continue
+        # A BALL ARRAY is a dense 2-D lattice. A connector (USB-C: 14 rows x
+        # 3 cols) or a QFN (7x7 with a thermal pad) also yields a grid, and
+        # their 0.5mm "pitch" is a pin pitch, not a ball pitch -- clamping the
+        # whole board's via for one of those is what regressed haasoscope
+        # (GND 2 -> 19 disconnected components). Require a square-ish lattice
+        # with enough rows AND columns to be a real array.
+        if len(g.rows) < 5 or len(g.cols) < 5:
+            continue
+        # A QFN/DFN is NOT a ball array: its pins form a perimeter lattice
+        # that reads as a dense grid (haasoscope U2, QFN-76 at 0.4mm, reports
+        # 23x23), and clamping the board's via for it regressed GND 2 -> 19
+        # disconnected components. The footprint NAME is the reliable signal
+        # -- a real array says BGA (or the vendor's own ball-array name).
+        _name = (getattr(fp, 'footprint_name', '') or '').upper()
+        if 'QFN' in _name or 'DFN' in _name or 'QFP' in _name:
+            continue
+        p = min(g.pitch_x, g.pitch_y)
+        if p < 0.2:
+            continue
+        if tightest is None or p < tightest:
+            tightest = p
+    if tightest is None:
+        return None
+    ideal = tightest - 2 * track_width - 2 * clearance
+    return max(fab_min_via, ideal)
+
+
+def fine_pitch_track_ceiling(pcb_path, clearance, fab_min_track):
+    """Largest track width that still escapes the TIGHTEST fine-pitch BGA array
+    on the board (mm), or ``None`` when no array is tight enough to matter.
+
+    A track must fit between two neighbouring balls with clearance on each
+    side: ``track <= pitch - ball - 2*clearance``. When the requested track is
+    larger, the escape engines cannot place it at all and every ball on that
+    array fails. Measured on haasoscope_pro_max_test (0.8mm-pitch G529, 0.4mm
+    pads, 0.300mm channel): at the default 0.3mm track the router spent 61868
+    iterations, routed 0 of 11 single-ended nets, and left the board with MORE
+    disconnected nets (9) than it started with (4). At 0.15mm it routed 222 of
+    223 and left 3. The router already printed a hint naming the fix; this
+    makes it actionable, exactly as ``fine_pitch_via_ceiling`` does for vias.
+
+    Returns the ceiling floored at ``fab_min_track`` (a track below the fab
+    floor is unmanufacturable), or ``None`` when every array already fits.
+    Uses the same BGA-array validation as ``fine_pitch_via_ceiling``: a QFN/DFN
+    perimeter lattice and a connector are not ball arrays, and clamping the
+    whole board for one of those regressed haasoscope (GND 2 -> 19).
+    """
+    try:
+        from kicad_parser import parse_kicad_pcb
+        from bga_fanout.grid import analyze_bga_grid
+    except Exception:
+        return None
+    try:
+        pcb = parse_kicad_pcb(pcb_path)
+    except Exception:
+        return None
+    tightest = None
+    for fp in pcb.footprints.values():
+        if len(fp.pads) < 12:
+            continue
+        try:
+            g = analyze_bga_grid(fp)
+        except Exception:
+            continue
+        if g is None:
+            continue
+        if len(g.rows) < 5 or len(g.cols) < 5:
+            continue
+        _name = (getattr(fp, 'footprint_name', '') or '').upper()
+        if 'QFN' in _name or 'DFN' in _name or 'QFP' in _name:
+            continue
+        p = min(g.pitch_x, g.pitch_y)
+        if p < 0.2:
+            continue
+        # Ball diameter: the largest pad on the array. A BGA ball is round,
+        # so its pad is the ball size; the channel is pitch - ball.
+        try:
+            ball = max(max(pp.size_x, pp.size_y) for pp in fp.pads)
+        except Exception:
+            continue
+        channel = p - ball
+        if channel <= 0:
+            continue
+        if tightest is None or channel < tightest:
+            tightest = channel
+    if tightest is None:
+        return None
+    ideal = tightest - 2 * clearance
+    return max(fab_min_track, ideal)
+
 def board_constraint(pcb_path, key, design_rules=None):
     """Return a DRC-enforced Board Constraint (mm) from the sibling .kicad_pro's
     ``design_settings.rules`` -- e.g. ``min_hole_to_hole``,

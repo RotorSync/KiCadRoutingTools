@@ -64,6 +64,13 @@ def refresh() -> None:
     # --- routing behavior switches (default ON, env turns OFF) -------------
     g['SEAM_REASK'] = _on_default('KICAD_SEAM_REASK', '')          # '' not in _OFF -> on
     g['ISLAND_LAUNCH'] = _on_default('KICAD_ISLAND_LAUNCH')
+    # C4 (#bulk-profile): fresh-per-call by-net copper index for the obstacle
+    # builders (get_stub_endpoints / precompute_all / precompute_net_obstacles)
+    # and SI aggressor-fingerprint dedup. Eliminates O(nets x all-segments)
+    # rescans with zero staleness risk (the index is rebuilt from live lists
+    # every call, preserving exact iteration order -> bit-for-bit identical
+    # output). Default ON; '0' restores the historical per-net full-board scan.
+    g['CACHE_BY_NET'] = _on_default('KICAD_CACHE_BY_NET')
     g['MULTIPOINT_STUB_SWITCH'] = _on_default('KICAD_MULTIPOINT_STUB_SWITCH')
     g['HYBRID_COUPLE'] = _on_default('KICAD_HYBRID_COUPLE', '')
     g['BUS_MULTIPOINT_SPAN'] = _on_default('KICAD_BUS_MULTIPOINT_SPAN')
@@ -77,6 +84,39 @@ def refresh() -> None:
     # after every net has already routed around the debris (and it never
     # touches input vias at all).
     g['STUB_DEBRIS_TRIM'] = _on_default('KICAD_STUB_DEBRIS_TRIM')
+    # Layer-suggestion seam (Phase B 3.3): feed the plan's preferred layer
+    # into the detailed router as a SOFT per-net layer-cost bias. Default OFF.
+    g['LAYER_SUGGEST'] = _s('KICAD_LAYER_SUGGEST', '0') == '1'
+    g['LAYER_SUGGEST_TAX'] = _f('KICAD_LAYER_SUGGEST_TAX', 1.3)
+    g['LAYER_SUGGEST_DEBUG'] = _s('KICAD_LAYER_SUGGEST_DEBUG', '') == '1'
+    # SI Phase 2: victim-net routing enforcement (aggressor-proximity
+    # costs). Default ON; KICAD_SI_ENFORCE=0 turns it off. Radius/cost
+    # knobs tune the proximity band (mm) and its peak cost (mm-equivalent).
+    # Defaults tuned 1.5/0.44 -> 0.8/0.1 on the carrier timing A/B: the
+    # 1.5mm band steered victims away from aggressors beyond the metric's
+    # own 1.0mm coupling window (wasted steering), and 0.44 over-priced the
+    # remaining band. 0.8/0.1 keeps most of the si_coupling win (+6.6 vs
+    # OFF, default's +11.5) at +0.8% step6 user time (default +12.8%),
+    # within the +5% budget; see carrier_lab/si_corpus_findings.md.
+    g['SI_ENFORCE'] = _on_default('KICAD_SI_ENFORCE')
+    g['SI_ENFORCE_RADIUS'] = _f('KICAD_SI_ENFORCE_RADIUS', 0.8)
+    g['SI_ENFORCE_COST'] = _f('KICAD_SI_ENFORCE_COST', 0.1)
+    g['SI_ENFORCE_DEBUG'] = _s('KICAD_SI_ENFORCE_DEBUG', '') == '1'
+    # Phase B Task 2: plan-informed net ordering (most-congested corridors
+    # first). Default OFF; KICAD_PLANNER_ORDERING=1 turns it on. No CLI flag
+    # this phase -- the env knob is how the A/B harness toggles the engine
+    # kwarg without a flag.
+    g['PLANNER_ORDERING'] = _s('KICAD_PLANNER_ORDERING', '0') == '1'
+    # C2 phase-3 ordering: promote long-span / high-pad-count multipoint
+    # nets earlier in the Phase-3 tap order (composite score =
+    # boxed-in-risk + alpha*log(1+span) + beta*log(1+pads)). The power
+    # trunks that burn millions of A* iterations routing LAST into a full
+    # board get routed while the board is emptier. Default OFF (the
+    # boxed-in-risk-only order is the production default); the env knob is
+    # how the A/B harness toggles it without a flag.
+    g['PHASE3_SPAN_FIRST'] = _s('KICAD_PHASE3_SPAN_FIRST', '0') == '1'
+    g['PHASE3_SPAN_ALPHA'] = _f('KICAD_PHASE3_SPAN_ALPHA', 5.0)
+    g['PHASE3_SPAN_BETA'] = _f('KICAD_PHASE3_SPAN_BETA', 2.0)
     g['IMPEDANCE_NECKDOWN'] = (_s('KICAD_IMPEDANCE_NECKDOWN', '1').strip().lower()
                                not in ('0', 'false', 'no', 'off'))
     # #648 oracle source union: kicad-cli DRC gates the demand set, the
@@ -138,6 +178,35 @@ def refresh() -> None:
     # set CLAMP=200000 as the deliberate speed-over-completion dial.
     g['DYNAMIC_ITERATIONS'] = _s('KICAD_DYNAMIC_ITERATIONS', '1') != '0'
     g['DYNAMIC_ITERATIONS_CLAMP'] = _i('KICAD_DYNAMIC_ITERATIONS_CLAMP', 10_000_000)
+    # C2 fruitless-cap A/B: the absolute ceiling for dynamic-iteration
+    # extension (default 1e7). A search that keeps earning tranches while
+    # its heuristic creeps down by tiny quanta can grind to 1e7 iterations
+    # on a genuinely-blocked tap edge; capping the ceiling makes it fall
+    # back to the rip-up ladder sooner. Env-tunable so the hypothesis is
+    # A/B-able without a crate bump.
+    g['DYNAMIC_ITERATIONS_CEILING'] = _i('KICAD_DYNAMIC_ITERATIONS_CEILING', 10_000_000)
+    # C2 fruitless-cap: fraction of initial_h below which best_h must have
+    # dropped for a dynamic-iteration search to keep earning tranches. 0.0 =
+    # disabled (the default). A wall-contouring search keeps improving best_h
+    # by tiny per-tranche quanta and can ride to the ceiling without ever
+    # approaching the target; this cumulative check stops extension once
+    # best_h is still above fruitless_pct * initial_h after the first
+    # tranche, falling back to the rip-up ladder sooner.
+    g['DYNAMIC_ITERATIONS_FRUITLESS_PCT'] = _f('KICAD_DYNAMIC_ITERATIONS_FRUITLESS_PCT', 0.0)
+    # Lane A adaptive fruitless cap (RATE-OF-IMPROVEMENT rule): once
+    # DYNAMIC_ITERATIONS_RATE_WINDOW tranches have been granted, a search keeps
+    # earning only while best_h has dropped by at least
+    # max(RATE_CELLS grid cells, RATE_PCT% of initial_h) over that window --
+    # sustained meaningful progress, not minimal per-tranche creep. A
+    # wall-contouring search whose best_h stalls (creeping one quantum per
+    # tranche forever) stops earning and falls back to the rip-up ladder
+    # sooner; a search still genuinely approaching keeps riding. Pure
+    # iteration-count accounting (deterministic). WINDOW=0 = disabled (the
+    # default). This replaces the C2 fixed-fraction fruitless_pct as the
+    # default lever; fruitless_pct stays available for A/B.
+    g['DYNAMIC_ITERATIONS_RATE_WINDOW'] = _i('KICAD_DYNAMIC_ITERATIONS_RATE_WINDOW', 0)
+    g['DYNAMIC_ITERATIONS_RATE_CELLS'] = _f('KICAD_DYNAMIC_ITERATIONS_RATE_CELLS', 4.0)
+    g['DYNAMIC_ITERATIONS_RATE_PCT'] = _f('KICAD_DYNAMIC_ITERATIONS_RATE_PCT', 10.0)
 
     # --- opt-in experiments (env turns ON) ----------------------------------
     g['COLLINEAR_VIAS'] = _opt_in('KICAD_COLLINEAR_VIAS')  # #487: on-axis vias
@@ -259,6 +328,13 @@ def refresh() -> None:
     # shortcut may inflict are the plane finalize / kicad-oracle recheck's
     # job, which runs after cleanup on both fronts.
     g['SMOOTH_ROUTE'] = _s('KICAD_SMOOTH_ROUTE', '')
+    # Beautification pass 1 (cleanup_pipeline pass 9c): professional
+    # hand-routing look -- PASS A trims genuinely-dangling copper back to the
+    # last real junction, PASS B re-bends acute/odd-angle pad entries to enter
+    # near-perpendicular. Both are conservative (connectivity-preserving,
+    # exact-clearance-gated) and default-ON. Tri-state like KICAD_SMOOTH_ROUTE:
+    # '' = follow the front default (ON), '1' forces on, '0' forces off.
+    g['BEAUTIFY'] = _s('KICAD_BEAUTIFY', '')
     # #600 improvement gate: refuse to ship a board this run made WORSE (more
     # previously-connected nets broken than newly connected). '0' disables --
     # for A/B, and for the rare case where an operator genuinely wants the

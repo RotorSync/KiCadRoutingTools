@@ -846,6 +846,15 @@ _SAME_AS_ROUTE = ('--debug-lines', '--debug-memory', '--enable-used-layers',
                   '--schematic-dir', '--strict-sizes', '--verbose')
 
 DIFF_CLI_ONLY = {f: ROUTE_CLI_ONLY[f] for f in _SAME_AS_ROUTE}
+# route_diff.py's OWN flags that the GUI converter does not carry. Each is
+# CLI-only for a stated reason, the same shape as ROUTE_CLI_ONLY.
+DIFF_CLI_ONLY.update({
+    '--explicit-pair': (
+        "names a diff pair by its two net names instead of by a pattern; "
+        "the GUI's differential tab picks pairs from the board's own "
+        "netclass/pattern rules, so there is no control to map it onto. "
+        "CLI-only by design."),
+})
 # KNOWN GAPS (route_diff.py). EMPTY: --diff-pair-centerline-setback left when
 # it got its converter row, its alias and its reset line.
 DIFF_KNOWN_GAPS = {}

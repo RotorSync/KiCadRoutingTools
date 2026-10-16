@@ -685,6 +685,7 @@ def manage_vias(
     clearance: float,
     track_width: float = 0.0,
     hole_to_hole_clearance: Optional[float] = None,
+    via_layers: Optional[List[str]] = None,
 ) -> Tuple[List[Dict], List[Dict], List['FanoutRoute']]:
     """
     Manage vias for fanout routes.
@@ -1132,7 +1133,17 @@ def manage_vias(
                     'y': pad_y,
                     'size': v_size,
                     'drill': v_drill,
-                    'layers': ['F.Cu', 'B.Cu'],
+                    # The via must SPAN every layer an escape tail can land
+                    # on. Hardcoding the outer pair was invisible while the
+                    # fanout only ever used F.Cu/B.Cu; with --layers naming
+                    # inner layers the tails moved to In1.Cu while the vias
+                    # stayed F.Cu<->B.Cu, so the copper touched no via at all
+                    # and the net broke by construction (haasoscope chain:
+                    # 216/216 balls 'escaped', 66 broken nets, blocking 50 ->
+                    # 109). `via_layers` is the caller's layer list; the outer
+                    # pair is the fallback that reproduces the old behaviour.
+                    'layers': list(via_layers) if via_layers
+                              else ['F.Cu', 'B.Cu'],
                     'net_id': route.net_id
                 })
                 _pending.add(pad_x, pad_y, v_size, v_drill, route.net_id,
@@ -3139,6 +3150,28 @@ def _generate_bga_fanout_core(footprint: Footprint,
                         or (abs(_s.end_x - _px) < 0.05 and abs(_s.end_y - _py) < 0.05)):
                     _prefanned.add(_s.net_id)
                     break
+        # PLANE nets are not escape candidates. A net with >= plane_min_pads
+        # balls on this footprint (or an excluded net that owns a pour) is
+        # served by the plane-drop pass -- it taps the plane with a via per
+        # ball and needs no escape channel at all. `underpad.is_plane` has
+        # always known this and skips them; the escape-priority machinery
+        # below did not, so on the haasoscope chain U3's 87 GND balls entered
+        # it as 86 'extra balls' and were reported as 'left for the router'
+        # -- after the plane-drop pass had already given them 33 gap vias and
+        # 54 in-pad vias. Escape channels are the scarce resource (#122);
+        # spending them on a net that has a plane is spending them on
+        # nothing. Same rule as is_plane, so the two cannot drift.
+        _plane_min_pads = 6
+        _fp_net_counts = Counter(p.net_name for p in footprint.pads if p.net_name)
+        _zone_net_names = {pcb_data.nets[z.net_id].name
+                           for z in getattr(pcb_data, 'zones', [])
+                           if getattr(z, 'net_id', None) in pcb_data.nets}
+        _plane_nets: Set[str] = set()
+        for _nm, _cnt in _fp_net_counts.items():
+            if _nm in _zone_net_names:
+                _plane_nets.add(_nm)
+            elif _cnt >= _plane_min_pads:
+                _plane_nets.add(_nm)
         _seen_nets: Set[int] = set()
         _extras: List = []
         for _p in footprint.pads:
@@ -3149,6 +3182,8 @@ def _generate_bga_fanout_core(footprint: Footprint,
             if _p.net_id in _nc_ids or _p.net_id in _prefanned:
                 continue
             if _p.net_name in _pair_nets:
+                continue
+            if _p.net_name in _plane_nets:
                 continue
             if net_filter and not matches_net_filter(_p.net_name, net_filter):
                 continue
@@ -3955,7 +3990,29 @@ def _generate_bga_fanout_core(footprint: Footprint,
 
         # Smart layer assignment (keeps diff pairs together, avoids existing tracks)
         _prog(f"assigning layers to {len(routes)} route(s)...")
-        assign_layers_smart(routes, layers, track_width, clearance, diff_pair_gap, existing_tracks, no_inner_top_layer)
+        # grid_step: the stagger quantum for exit points (round 68). The BGA
+        # grid has no step field, so derive it from the pitch -- the router
+        # works on 0.1mm cells and the pitch is a multiple of that on every
+        # board in the corpus.
+        _gstep = min(grid.pitch_x, grid.pitch_y) / 8.0 if min(grid.pitch_x, grid.pitch_y) > 0 else 0.1
+        # A tail may only land on a layer the fanout's OWN vias span. The
+        # vias are through-vias between the outer pair of `layers`
+        # (underpad.py: [layers[0], layers[-1]]), so a tail on an INNER layer
+        # is reachable by nothing: the copper touches no via and the net is
+        # broken by construction. Invisible on 2 layers, where the outer pair
+        # IS every layer. Measured on the haasoscope chain with --layers
+        # naming all 10: 216/216 balls 'escaped', 66 broken nets, blocking
+        # 109 -- against 12 broken and blocking 50 when the tails stay on the
+        # layers the vias reach. `escaped` cannot see this: it asks whether
+        # copper left the array, not whether the board can reach it.
+        _tail_layers = layers if len(layers) <= 2 else [layers[0], layers[-1]]
+        if len(_tail_layers) < len(layers):
+            print(f"  Escape tails restricted to the via span "
+                  f"({', '.join(_tail_layers)}): the fanout's vias are "
+                  f"through-vias between those layers, so a tail on any of "
+                  f"the {len(layers) - 2} inner layer(s) would be reachable "
+                  f"by nothing.")
+        assign_layers_smart(routes, _tail_layers, track_width, clearance, diff_pair_gap, existing_tracks, no_inner_top_layer, grid_step=_gstep)
 
         # Calculate jog length = distance from BGA edge to first pad row/col
         # This is half the pitch (since edge is pitch/2 from first pad)
@@ -4037,7 +4094,8 @@ def _generate_bga_fanout_core(footprint: Footprint,
         vias_to_add, vias_to_remove, via_blocked_routes = manage_vias(
             routes, pcb_data, layers[0], via_size, via_drill, clearance,
             track_width=track_width,
-            hole_to_hole_clearance=hole_to_hole_clearance
+            hole_to_hole_clearance=hole_to_hole_clearance,
+            via_layers=layers
         )
 
         # Routes whose required via-in-pad would hit an immovable foreign pad
@@ -4140,7 +4198,8 @@ def _generate_bga_fanout_core(footprint: Footprint,
         vias_to_add, vias_to_remove, _reblocked = manage_vias(
             best_routes, pcb_data, layers[0], via_size, via_drill, clearance,
             track_width=track_width,
-            hole_to_hole_clearance=hole_to_hole_clearance)
+            hole_to_hole_clearance=hole_to_hole_clearance,
+            via_layers=layers)
         if _reblocked:
             from bga_fanout.reroute import _remove_route_tracks
             _rb_net_ids = {r.net_id for r in _reblocked}
