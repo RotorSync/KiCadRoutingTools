@@ -123,7 +123,8 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
                             clearance, field=None,
                             keepout_areas=None,
                             edge_geom=None,
-                            edge_clr=None):
+                            edge_clr=None,
+                            net_clearances=None):
     from single_ended_routing import (_seg_foreign_pad_dist,
                                       _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist,
@@ -139,17 +140,18 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
         if bnd is not None and bnd >= req:
             return True
     pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                               base_clearance=clearance, window=win)
+                               base_clearance=clearance,
+                               net_clearances=net_clearances, window=win)
     if pd < clearance + w / 2.0 - 1e-4:
         return False
     sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                               net_clearances=None, base_clearance=clearance,
-                               window=win)
+                               net_clearances=net_clearances,
+                               base_clearance=clearance, window=win)
     if sd < clearance + w / 2.0 - 1e-4:
         return False
     vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                               net_clearances=None, base_clearance=clearance,
-                               window=win)
+                               net_clearances=net_clearances,
+                               base_clearance=clearance, window=win)
     if vd < clearance + w / 2.0 - 1e-4:
         return False
     hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
@@ -474,6 +476,9 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
     bec = getattr(config,'board_edge_clearance',0.0) or 0.0
     edge_clr = max(clr, bec)
     pcb_data._beautify_clr = clr
+    # #436: the per-net netclass map, so a jog re-bend is graded at the
+    # PAIRWISE clearance, not the global one.
+    pcb_data._beautify_nc = (getattr(config, 'net_clearances', None) or None) if config else None
     removed = []
     added = []
     nets_changed = set()
@@ -613,7 +618,8 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
                                     field=field,
                                     keepout_areas=keepout_areas,
                                     edge_geom=edge_geom,
-                                    edge_clr=edge_clr):
+                                    edge_clr=edge_clr,
+                                    net_clearances=getattr(pcb_data,'_beautify_nc',None)):
                                 ok = False; break
                         if not ok:
                             continue
@@ -667,6 +673,7 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
 
     try:
         del pcb_data._beautify_clr
+        pcb_data.__dict__.pop('_beautify_nc', None)
     except AttributeError:
         pass
     return removed, added
@@ -683,6 +690,9 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
     bec = getattr(config,'board_edge_clearance',0.0) or 0.0
     edge_clr = max(clr, bec)
     pcb_data._beautify_clr = clr
+    # #436: the per-net netclass map, so a jog re-bend is graded at the
+    # PAIRWISE clearance, not the global one.
+    pcb_data._beautify_nc = (getattr(config, 'net_clearances', None) or None) if config else None
     removed = []
     added = []
     nets_changed = set()
@@ -855,7 +865,8 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
                                 layer,w,layer_clr,
                                 keepout_areas=keepout_areas,
                                 edge_geom=edge_geom,
-                                edge_clr=edge_clr):
+                                edge_clr=edge_clr,
+                                net_clearances=getattr(pcb_data,'_beautify_nc',None)):
                             ok=False; break
                     if not ok:
                         continue
@@ -891,6 +902,7 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
 
     try:
         del pcb_data._beautify_clr
+        pcb_data.__dict__.pop('_beautify_nc', None)
     except AttributeError:
         pass
     return removed, added

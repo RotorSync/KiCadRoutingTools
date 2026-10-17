@@ -256,6 +256,9 @@ def beautify_stub_repair(pcb_data,
     edge_clr = max(clr, bec)
     pcb_data._beautify_clr = clr
     pcb_data._beautify_bec = bec
+    # #436: the per-net netclass map, so a repaired stub is graded at the
+    # PAIRWISE clearance, not the global one.
+    pcb_data._beautify_nc = (getattr(config, 'net_clearances', None) or None) if config else None
 
     from beautify_jog import (_seg_clears_prefiltered,
                               _build_keepout_areas,
@@ -271,7 +274,8 @@ def beautify_stub_repair(pcb_data,
                 field=None,
                 keepout_areas=keepout_areas,
                 edge_geom=edge_geom,
-                edge_clr=edge_clr)
+                edge_clr=edge_clr,
+                net_clearances=getattr(pcb_data, '_beautify_nc', None))
         except Exception:
             return False
 
@@ -469,6 +473,7 @@ def beautify_stub_repair(pcb_data,
     pcb_data.segments = saved_segs
     try:
         del pcb_data._beautify_clr
+        pcb_data.__dict__.pop('_beautify_nc', None)
         del pcb_data._beautify_bec
     except AttributeError:
         pass

@@ -103,6 +103,27 @@ def _board_pad_local_max(pcb_data):
     return mx
 
 
+def _board_pad_extent_max(pcb_data):
+    """Cached board-wide maximum pad half-extent (mm).
+
+    The foreign-pad kernels window pads by their BBOX, so the scan window must
+    reach the largest pad half-extent beyond the clearance threshold or a wide
+    pad whose edge is close but whose centre is far is never examined. Pads are
+    static during a route, so this is computed once per board and cached."""
+    cache = getattr(pcb_data, '_board_pad_extent_max', None)
+    if cache is not None:
+        return cache
+    mx = 0.0
+    for pads in pcb_data.pads_by_net.values():
+        for p in pads:
+            e = max(getattr(p, 'size_x', 0.0) or 0.0,
+                    getattr(p, 'size_y', 0.0) or 0.0) / 2.0
+            if e > mx:
+                mx = e
+    pcb_data._board_pad_extent_max = mx
+    return mx
+
+
 def _scan_window(pcb_data, threshold, net_clearances=None, track_clearances=None):
     """Per-call effective scan window for a clearance check against foreign
     copper: the largest distance at which the check could still fail.
@@ -129,6 +150,14 @@ def _scan_window(pcb_data, threshold, net_clearances=None, track_clearances=None
         m = max(track_clearances.values()) if track_clearances else 0.0
         if m > cap:
             cap = m
+    # The pad kernels window on the pad's BBOX (centre +/- half-extent), so a
+    # pad whose EDGE is inside the window is kept even when its CENTRE is far
+    # outside it. A window of `threshold` alone therefore misses every pad
+    # wider than the threshold: flat_hierarchy's VCC_PIC re-bend sat 0.575mm
+    # from a 1.6mm VCC pad's edge while the window was 0.45mm, so the kernel
+    # reported "no foreign pad" and the re-bend shipped a 0.075mm overlap.
+    # Reach at least the largest pad half-extent on the board.
+    cap += _board_pad_extent_max(pcb_data)
     return threshold + cap
 
 

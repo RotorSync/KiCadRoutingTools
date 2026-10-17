@@ -179,9 +179,15 @@ def _angle_between(a1, a2):
 
 
 def _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w,
-                clearance):
+                clearance, net_clearances=None):
     """Exact clearance check for a candidate segment against foreign copper,
-    mirroring single_ended_routing's clears() kernels."""
+    mirroring single_ended_routing's clears() kernels.
+
+    ``net_clearances`` (#436): the per-net netclass map. Without it the kernels
+    grade every foreign pad/segment/via at the GLOBAL clearance, so a re-bend
+    that is legal at 0.2mm but illegal at a 0.4mm netclass clearance ships as a
+    real DRC violation (flat_hierarchy: VCC_PIC re-bent to 0.325mm from a VCC
+    pad whose class demands 0.4mm)."""
     from single_ended_routing import (_seg_foreign_pad_dist,
                                       _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist,
@@ -192,17 +198,18 @@ def _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     win = _scan_window(pcb_data, clearance + w / 2.0)
     pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                base_clearance=clearance,
+                               net_clearances=net_clearances,
                                window=win)
     if pd < clearance + w / 2.0 - 1e-4:
         return False
     sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                               net_clearances=None,
+                               net_clearances=net_clearances,
                                base_clearance=clearance,
                                window=win)
     if sd < clearance + w / 2.0 - 1e-4:
         return False
     vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                               net_clearances=None,
+                               net_clearances=net_clearances,
                                base_clearance=clearance,
                                window=win)
     if vd < clearance + w / 2.0 - 1e-4:
@@ -251,10 +258,12 @@ def _try_rebend(pcb_data, net_id, s, pad):
             continue
         # both new segments must clear
         if not _seg_clears(pcb_data, net_id, fx,fy,bx,by,layer,w,
-                           getattr(pcb_data,'_beautify_clr',0.1)):
+                           getattr(pcb_data,'_beautify_clr',0.1),
+                           getattr(pcb_data,'_beautify_nc',None)):
             continue
         if not _seg_clears(pcb_data, net_id, bx,by,ex,ey,layer,w,
-                           getattr(pcb_data,'_beautify_clr',0.1)):
+                           getattr(pcb_data,'_beautify_clr',0.1),
+                           getattr(pcb_data,'_beautify_nc',None)):
             continue
         # build new segments
         seg1 = Segment(start_x=fx, start_y=fy, end_x=bx, end_y=by,
@@ -275,6 +284,9 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
     from check_connected import check_net_connectivity
     clr = getattr(config,'clearance',0.1) if config else 0.1
     pcb_data._beautify_clr = clr
+    # #436: the per-net netclass map, so a re-bend is graded at the PAIRWISE
+    # clearance (max of the two nets' classes), not the global one.
+    pcb_data._beautify_nc = (getattr(config, 'net_clearances', None) or None) if config else None
     removed = []
     added = []
     nets_changed = set()
@@ -323,6 +335,7 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
             segs=[x for x in segs if id(x) not in r_ids]+a_segs
     try:
         del pcb_data._beautify_clr
+        pcb_data.__dict__.pop('_beautify_nc', None)
     except AttributeError:
         pass
     return removed, added
