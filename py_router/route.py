@@ -1916,26 +1916,12 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
 
     # Set default layer costs if not specified
     # 4+ layers: all 1.0 (inner layers available for routing)
-    # 2 layers: F.Cu=1.0, B.Cu=2.5 (prefer top layer)
-    #
-    # The 2-layer penalty is LOAD-BEARING, not a preference: removing it
-    # (1.0/1.0) cuts vias ~40% but strands pads -- interf_u_unrouted_placed
-    # goes blocking 1 -> 10 (broken 1 -> 10: /PC-A1, /PC-A2, /PC-A6, /PC-A7,
-    # /REF7, /REF8, /REF10, VCC). A pad on the top layer is reachable from
-    # the top; pushing traffic to the bottom strands it. Swept 1.0/1.5/2.0/
-    # 2.5/3.0/4.0 on that board: 10/7/8/1/1/2. 2.5 and 3.0 tie on blocking.
-    #
-    # 2.5 is preferred over 3.0 because vias are the FIRST element of
-    # board_score's quality tuple (vias, copper_mm, segments), compared once
-    # blocking ties. Across the 12 two-layer fixtures 2.5 gives 844 vias to
-    # 3.0's 981 (-14%) at IDENTICAL blocking on every board. It is not a
-    # free lunch -- 2.5 trades vias for copper on some boards (interf_u_
-    # unrouted: 196 vias/4940mm vs 199/4817mm) -- but vias lead the tuple.
+    # 2 layers: F.Cu=1.0, B.Cu=3.0 (prefer top layer)
     if not layer_costs:
         if len(layers) >= 4:
             layer_costs = [1.0] * len(layers)
         else:
-            layer_costs = [1.0 if layer == 'F.Cu' else 2.5 for layer in layers]
+            layer_costs = [1.0 if layer == 'F.Cu' else 3.0 for layer in layers]
 
     # Full-stack normalization: the config must ALWAYS carry every board
     # copper layer -- copper on a layer absent from config.layers is invisible
