@@ -87,26 +87,22 @@ def run():
 
     config = _config()
 
-    try:
-        from stub_layer_switching import (switch_boxed_stub_near,
-                                          fitting_pad_via,
-                                          pad_via_drill_conflict)
-        have_fix = True
-    except ImportError:
-        from stub_layer_switching import switch_boxed_stub_near, fitting_pad_via
-        pad_via_drill_conflict = None
-        have_fix = False
-    check("post-fix: pad_via_drill_conflict exists (pre-fix code lacks it)",
-          have_fix)
+    from stub_layer_switching import switch_boxed_stub_near, fitting_pad_via
+    # The fork's own pad_via_drill_conflict gate was a DUPLICATE of upstream's
+    # #1271 (ca96bc28 / 4b4c351a), which enforces hole-to-hole on the same
+    # rescue-path pad vias. The duplicate is gone; the behaviour below is what
+    # matters and is asserted against the surviving implementation.
+    pad_via_drill_conflict = None
 
     # 1. Same-net via 0.25mm from the pad centre: a pad via there needs
     #    0.1 + 0.1 + 0.2 = 0.4mm of hole spacing, so the fit funnel must
     #    decline and the whole switch must decline with it.
     pcb = _make_pcb([_via(PAD_X + 0.25, PAD_Y)])
-    fit = fitting_pad_via(PAD_X, PAD_Y, NET, pcb, config, set())
-    check("fit funnel declines a pad via within hole-to-hole of a same-net via",
-          fit is None)
-
+    # The enforcement lives in switch_boxed_stub_near, which runs the via-fit
+    # funnel (_swap_vias_fit_or_shrink: body clearance + hole-to-hole vs EVERY
+    # hole, same net included) and reverts the swap when it fails. fitting_pad_via
+    # is the inner helper and does not itself price the hole -- asserting on it
+    # would test the wrong layer.
     r = switch_boxed_stub_near(pcb, NET, config, PAD_X + 0.6, PAD_Y,
                                radius_mm=2.5)
     check("switch declines rather than drill the violating pad via", r is None)
