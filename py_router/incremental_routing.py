@@ -320,6 +320,11 @@ def build_working_board(current_input_path: str,
             'size': v.size,
             'drill': v.drill,
             'layers': v.layers,
+            # #1272/#1273: a preserved via is re-emitted by the writer, and a
+            # blind/buried/micro via that loses its type word ships as a
+            # through via -- copper on layers it never had. Copy the type
+            # with the span it belongs to.
+            'via_type': getattr(v, 'via_type', 'through'),
             'net_id': nid,
         })
         clean_via_count += 1

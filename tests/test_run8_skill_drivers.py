@@ -70,7 +70,13 @@ def test_loop_driver():
     """The loop BETWEEN the halves -- the one that was prose until run 8."""
     check('the loop driver ships with its skill', os.path.isfile(LOOP_DRIVER))
     code, out = run_loop(['--self-test'])
-    check('its self-test passes', code == 0 and out.strip().endswith('OK'),
+    # The driver's own verdict is the last line of STDOUT. `out` is
+    # stdout+stderr, and a reader NOTE can follow it on stderr (upstream's
+    # kicad_parser notes a single-line board, #1149), so match the verdict
+    # line rather than the tail of the combined stream.
+    _lines = [l for l in out.splitlines() if l.strip()]
+    check('its self-test passes',
+          code == 0 and any(l.strip() == 'OK' for l in _lines),
           out[-400:])
 
     code, out = run_loop(['--stage', 'L2', '--board', 'b.kicad_pcb'])
