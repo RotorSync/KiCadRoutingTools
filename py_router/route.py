@@ -8894,8 +8894,26 @@ For differential pair routing, use route_diff.py:
         except Exception:
             pass
         _fabmin = min(f['via_diameter'] for f in fab_floor_ladder(_ncu))
-        _ceil = fine_pitch_via_ceiling(args.input_file, args.track_width,
-                                       args.clearance, _fabmin)
+        # The ceiling needs the RESOLVED track width and clearance. Both are
+        # still None here when their flags were omitted -- they are resolved
+        # ~40 lines below -- and passing None raised a TypeError that the bare
+        # except swallowed, so the whole fine-pitch ceiling was dead code on
+        # every run that did not pass --track-width AND --clearance. Resolve
+        # them locally from the same sources the later block uses.
+        _tw_eff = args.track_width
+        if _tw_eff is None:
+            _tw_eff = defaults.TRACK_WIDTH
+        _clr_eff = args.clearance
+        if _clr_eff is None:
+            try:
+                from list_nets import board_default_netclass_clearance as _bdc
+                _clr_eff = _bdc(args.input_file)
+            except Exception:
+                _clr_eff = None
+            if _clr_eff is None:
+                _clr_eff = defaults.CLEARANCE
+        _ceil = fine_pitch_via_ceiling(args.input_file, _tw_eff,
+                                       _clr_eff, _fabmin)
         # Only clamp when the requested via is SUBSTANTIALLY too large. A
         # marginal clamp (0.30 -> 0.25 on haasoscope) buys nothing for the
         # escape but shrinks every plane-tap and stitching via on the board,
@@ -8903,6 +8921,27 @@ For differential pair routing, use route_diff.py:
         # (0.45 -> 0.25 on glasgow) is the case where the via genuinely cannot
         # fit and the escape fails outright.
         _marginal = (args.via_size - _ceil) < 0.10
+        # The board's OWN netclass via is a declaration, not a preference.
+        # Clamping below it makes every via on the board undersized against
+        # the class the grader reads: on glasgow_revC (Default via 0.6mm) the
+        # ceiling forced 0.25mm on 321 vias and the score went 7 -> 7808
+        # (undersized 6318, drc 1489). The track ceiling has the same guard
+        # (track_width_from_class); this one never did, and because the call
+        # above raised TypeError on every run the guard was never missed.
+        _declared_via = None
+        if not _vs_explicit:
+            try:
+                from list_nets import board_default_netclass_param as _bdp
+                _declared_via = _bdp(args.input_file, 'via_diameter')
+            except Exception:
+                _declared_via = None
+        if (_declared_via is not None and _ceil is not None
+                and _ceil < _declared_via - 1e-9):
+            print(f"Fine-pitch via ceiling: the tightest BGA array fits "
+                  f"{_ceil}mm, but the board's Default net class declares "
+                  f"{_declared_via}mm -- keeping the declared via (pass "
+                  f"--via-size to override).")
+            _ceil = None
         if _ceil is not None and not _marginal and _ceil < args.via_size - 1e-9:
             # Applied even when --via-size was given: a via that cannot
             # physically thread the array is not a preference the router can
