@@ -2268,6 +2268,32 @@ def _underpad_shrink_rescue(footprint, pcb_data, grid, layers, up_kw,
             vias_to_add = vias_to_add + v2
             failed_nets = [p.net_name for p in _left]
             warn_fab_escalation('under-pad escape rescue')
+            # The rung's CLEARANCE descent must reach the run ledger, or the
+            # .kicad_pro writeback (which reads clearance_ledger.effective)
+            # records the nominal clearance while the board carries copper
+            # that only clears at the rung's. Measured on the haasoscope
+            # chain: U1 escaped at 0.09mm against a 0.25mm request, the
+            # ledger held 1904 via_diameter notes and ZERO clearance notes,
+            # the project kept declaring 0.25, and the escape shipped a
+            # segment 0.0084mm inside pad U1.AB4 -- legal at 0.09, a
+            # pad-segment violation at 0.25. Note it per rescued ball's net
+            # so the ledger names what actually moved.
+            if cl < cl0 - 1e-9:
+                # TWO ledgers, and the writeback reads the OTHER one:
+                # clearance_ledger.record() sets the running minimum that
+                # effective()/get_min() return and that the .kicad_pro
+                # writeback grades at; fab_tiers.note_narrowing() only
+                # appends a disclosure row. Recording the descent in the
+                # disclosure ledger alone left the project declaring the
+                # nominal clearance -- which is exactly the bug.
+                import clearance_ledger as _clr
+                _clr.record(cl)
+                from fab_tiers import note_narrowing as _note_clr
+                for _p in _bare:
+                    if _p not in _left:
+                        _note_clr(_p.net_id, 'clearance', cl0, cl,
+                                  'under-pad escape rescue',
+                                  net_name=_p.net_name)
         if not failed_nets:
             break
     return tracks, vias_to_add, failed_nets
