@@ -1774,6 +1774,27 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
             # classification treats a terrain-only net as a clean failure.
             if not edge_results and not fully and num >= num0:
                 merged['rescue_terrain'] = True
+            # A FAILED attempt must not throw away copper an EARLIER attempt
+            # on this same net already laid. The rescue runs once per
+            # disconnected-part count, so a net can be rescued more than
+            # once in a run: on interf_u_unrouted_placed /PC-A9 the first
+            # attempt (kind=partial) succeeded -- 32 segments, 7 vias,
+            # 2 parts folded to 1 -- and the two later attempts (kind=failed)
+            # each replaced routed_results[net_id] with a merged dict built
+            # ONLY from their own tap_results+edge_results. The successful
+            # copper was dropped and the net shipped broken while the log
+            # said 'fully reconnected'. Fold into the existing result the
+            # same way the partial branch below does.
+            _prev = routed_results.get(net_id)
+            if _prev is not None:
+                merged['new_segments'] = (list(_prev.get('new_segments') or [])
+                                          + list(merged['new_segments']))
+                merged['new_vias'] = (list(_prev.get('new_vias') or [])
+                                      + list(merged['new_vias']))
+                merged['iterations'] = (int(_prev.get('iterations') or 0)
+                    + int(merged.get('iterations') or 0))
+                if _prev.get('rescue_terrain'):
+                    merged['rescue_terrain'] = True
             state.results.append(merged)
             if not fully:
                 merged['failed_pads_info'] = _unconnected_pads_info(comp_pads)
