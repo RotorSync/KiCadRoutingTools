@@ -8912,6 +8912,26 @@ For differential pair routing, use route_diff.py:
                 _clr_eff = None
             if _clr_eff is None:
                 _clr_eff = defaults.CLEARANCE
+        # The via ceiling must be computed at the track width the router will
+        # ACTUALLY route at, not the one it was asked for. batch_route lowers
+        # the track to fine_pitch_track_ceiling before it routes (ulx3s: 0.3
+        # asked, 0.092 routed), and this block runs in main() BEFORE that --
+        # so it sized the via against a 0.3 track the board never uses. On
+        # ulx3s that gave a 0.25mm ceiling and clamped every via on the board
+        # to 0.25, while at the routed 0.092 track the same array fits 0.416
+        # and the 0.45 asked is legal. Resolve the same ceiling here so the
+        # two agree; a board that keeps its track width is unaffected.
+        try:
+            from list_nets import fine_pitch_track_ceiling as _fptc
+            from fab_tiers import fab_floor_ladder as _ffl
+            _fabmin_tw = min(f.get('track_width', 0.0889)
+                             for f in _ffl(_ncu))
+            _tceil = _fptc(args.input_file, _clr_eff, _fabmin_tw)
+            if (_tceil is not None and _tceil < _tw_eff - 1e-9
+                    and (_tw_eff - _tceil) >= 0.05):
+                _tw_eff = _tceil
+        except Exception:
+            pass
         _ceil = fine_pitch_via_ceiling(args.input_file, _tw_eff,
                                        _clr_eff, _fabmin)
         # Only clamp when the requested via is SUBSTANTIALLY too large. A
