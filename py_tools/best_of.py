@@ -74,8 +74,16 @@ SCORE = os.path.join(HERE, "board_score.py")
 # again an ARM, not a default. Only valid on 2-layer boards; on 4-layer
 # boards route.py rejects a 2-value list, and that arm simply fails and is
 # skipped.
+# via_cost=2000  the aggressive end of the via-cost sweep. On
+# interf_u_unrouted it takes 199 vias to 73 at blocking=0, and across the
+# corpus it is the single biggest quality win measured: interf_u_plane
+# 183->65, flat_hierarchy 39->1, sonde_u 16->0, splitflap_driver 165->114.
+# It regresses lvds_converter_dualclk 0->4 and interf_u_unrouted_placed
+# 1->4 at EVERY value tried (500, 1000, 2000), so it is an arm, not a
+# default -- the search takes it on the six boards it wins and leaves the
+# two it breaks on another arm.
 DEFAULT_VARIANTS = ["track=0.3", "track=0.15", "via_cost=150",
-                    "layer_costs=1.0,1.0"]
+                    "layer_costs=1.0,1.0", "via_cost=2000"]
 
 
 def _parse_variant(text):
