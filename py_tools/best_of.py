@@ -82,8 +82,15 @@ SCORE = os.path.join(HERE, "board_score.py")
 # 1->4 at EVERY value tried (500, 1000, 2000), so it is an arm, not a
 # default -- the search takes it on the six boards it wins and leaves the
 # two it breaks on another arm.
+# grid_step=0.05  a finer search grid. It is the only arm that recovers
+# interf_u_unrouted_placed at BLOCKING=0 (the default is 1, and via_cost=2000
+# breaks it to 4). The terminal escalation ladder varies track width and via
+# size but NEVER grid step (net_rescue._escalation_ladder), so a pad the
+# coarse grid cannot reach is never retried at a finer one -- this arm is
+# that retry. It costs vias (252 vs 307 on that board) and is slower.
 DEFAULT_VARIANTS = ["track=0.3", "track=0.15", "via_cost=150",
-                    "layer_costs=1.0,1.0", "via_cost=2000"]
+                    "layer_costs=1.0,1.0", "via_cost=2000",
+                    "grid_step=0.05"]
 
 
 def _parse_variant(text):
