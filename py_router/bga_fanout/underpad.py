@@ -1018,7 +1018,16 @@ def generate_underpad_escape(footprint: Footprint,
     # escalation_rungs: empty under --escalation off, raised to the board's
     # own minimums under board (#857).
     floors = escalation_rungs(_copper)
-    _via_limit = pitch - 2 * track_width - 2 * clearance
+    # ONE track threads the gap between two adjacent vias, not two: the
+    # escape lays a single stub per ball, and the corridor it walks is one
+    # track wide. The old form subtracted 2 * track_width, which over-shrank
+    # every via by a full track width -- on ulx3s U1 (0.8 pitch, 0.12 track,
+    # 0.1 clearance) it capped the via at 0.36 and stepped a legal 0.45 down
+    # to 0.30, so the fanout laid 0.30 vias where 0.45 fit and the plane web
+    # test's 0.12-pour control saw a narrowing it should never have seen.
+    # The gap a track must thread is pitch - via, and it needs
+    # track + 2 * clearance, so via <= pitch - track - 2 * clearance.
+    _via_limit = pitch - track_width - 2 * clearance
     # #1162: ACT on the overshoot, do not merely warn about it. The caller
     # passed a via too large for the pitch (haasoscope U1: 0.30mm against a
     # 0.29mm limit, a 0.01mm overshoot, 10 pad edges failed). Shrink the
