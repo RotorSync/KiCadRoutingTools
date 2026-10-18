@@ -54,10 +54,19 @@ ROOT = os.path.dirname(HERE)
 ROUTE = os.path.join(ROOT, "py_router", "route.py")
 SCORE = os.path.join(HERE, "board_score.py")
 
-# The default arms. 0.3 is route.py's own fallback; 0.15 is the width that
-# rescued interf_u_unrouted_placed and tigard and watchy. Both are legal on
-# every board measured -- neither is below a declared minimum.
-DEFAULT_VARIANTS = ["track=0.3", "track=0.15"]
+# The default arms.
+#
+# track=0.3   route.py's own fallback width.
+# track=0.15  the width that rescued interf_u_unrouted_placed, tigard and
+#             watchy. Both widths are legal on every board measured --
+#             neither is below a declared minimum.
+# via_cost=150  cuts vias 20-38% on nine of twelve boards (interf_u_unrouted
+#             199->136, interf_u_plane 183->123, sonde_u 16->10) and turns
+#             watchy 1->0. It regresses kit-dev-coldfire 2->19, which is
+#             exactly why it is an ARM and not a default: the directional
+#             gate forbids shipping it, and the search picks it only where
+#             it wins.
+DEFAULT_VARIANTS = ["track=0.3", "track=0.15", "via_cost=150"]
 
 
 def _parse_variant(text):
@@ -92,9 +101,15 @@ def _score(board):
     for line in out.stdout.splitlines():
         if line.startswith("SCORE_JSON="):
             try:
-                return json.loads(line[len("SCORE_JSON="):]).get("blocking")
+                d = json.loads(line[len("SCORE_JSON="):])
             except Exception:
                 return None
+            # (blocking, vias). Blocking leads -- it is the correctness
+            # metric. Vias break ties: two arms that both route clean are
+            # not equal, and the one with fewer vias is the better board.
+            # Without this, interf_u_unrouted kept the 199-via arm over a
+            # 136-via arm because both graded 0 and the first listed won.
+            return (d.get("blocking"), (d.get("quality") or {}).get("vias", 0))
     return None
 
 
