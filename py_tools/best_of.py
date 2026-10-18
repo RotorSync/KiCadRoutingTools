@@ -66,7 +66,16 @@ SCORE = os.path.join(HERE, "board_score.py")
 #             exactly why it is an ARM and not a default: the directional
 #             gate forbids shipping it, and the search picks it only where
 #             it wins.
-DEFAULT_VARIANTS = ["track=0.3", "track=0.15", "via_cost=150"]
+# layer_costs=1.0,1.0  balances the copper across the two outer layers.
+# The default leaves 76% of copper on F.Cu (1046 vs 347 on
+# interf_u_unrouted); this arm flips it (856 vs 1186) and drops vias
+# 199->120. It wins outright on interf_u_unrouted (120), splitflap_driver
+# (130) and esp_prog (23), but breaks interf_u_unrouted_placed 1->10 -- so
+# again an ARM, not a default. Only valid on 2-layer boards; on 4-layer
+# boards route.py rejects a 2-value list, and that arm simply fails and is
+# skipped.
+DEFAULT_VARIANTS = ["track=0.3", "track=0.15", "via_cost=150",
+                    "layer_costs=1.0,1.0"]
 
 
 def _parse_variant(text):
@@ -82,7 +91,11 @@ def _parse_variant(text):
     # "route failed" for every arm.
     key = {"track": "track_width"}.get(key, key)
     flag = "--" + key.replace("_", "-")
-    return [flag, val]
+    # A comma-separated value is a LIST argument (--layer-costs takes one
+    # value per routing layer). `layer_costs=1.0,1.0` must become
+    # ["--layer-costs", "1.0", "1.0"], not ["--layer-costs", "1.0,1.0"],
+    # which argparse rejects.
+    return [flag] + val.split(",")
 
 
 def _score(board):
