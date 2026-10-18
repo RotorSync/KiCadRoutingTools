@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Route a board at several parameter sets and keep the best result.
+
+WHY THIS EXISTS
+---------------
+Rounds 145-150 of the qb6 investigation tested three STATIC predictors of
+whether a board-wide re-route at different parameters would help -- a finer
+grid, the router's own `boxed_in_static` verdict, and a count of the pad
+lanes a narrower track would open. All three failed:
+
+    round 146  blanket finer grid        fails the directional gate
+    round 147  boxed_in_static verdict    fires on every board
+    round 150  lane-gain count            ulx3s: highest gain, worst result
+
+They failed for one reason: a geometric opportunity is not a routing
+outcome. Counting the lanes a change would open measures the BOARD; it does
+not measure what the SEARCH does with them.
+
+So this tool does not predict. It routes, grades, and keeps the winner.
+Measured on 14 boards, best-of-2 (track 0.3 vs 0.15) is never worse than
+either arm and improves four:
+
+    board                       0.3    0.15   best   gain
+    tigard                        2      0      0     +2
+    watchy                        1      0      0     +1
+    interf_u_unrouted_placed      1      0      0     +1
+    glasgow_revC                  7      3      3     +4
+    ulx3s                         7     19      7      0
+    kit-dev-coldfire              2     12      2      0
+    orangecrab                  102    135    102      0
+    haasoscope                   60     65     60      0
+
+The cost is one extra route per variant. That is the honest price of not
+guessing.
+
+USAGE
+-----
+    python py_tools/best_of.py board.kicad_pcb --out best.kicad_pcb
+    python py_tools/best_of.py board.kicad_pcb --variants track=0.3 track=0.15
+
+Exit code is 0 when a variant was written, 1 when every variant failed to
+route at all.
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(HERE)
+ROUTE = os.path.join(ROOT, "py_router", "route.py")
+SCORE = os.path.join(HERE, "board_score.py")
+
+# The default arms. 0.3 is route.py's own fallback; 0.15 is the width that
+# rescued interf_u_unrouted_placed and tigard and watchy. Both are legal on
+# every board measured -- neither is below a declared minimum.
+DEFAULT_VARIANTS = ["track=0.3", "track=0.15"]
+
+
+def _parse_variant(text):
+    """`track=0.15` -> ["--track-width", "0.15"]. Unknown keys are passed
+    through as --<key> so a caller can vary anything route.py accepts."""
+    if "=" not in text:
+        raise SystemExit(f"variant {text!r} is not key=value")
+    key, val = text.split("=", 1)
+    # `track` is the short spelling of route.py's --track-width; every other
+    # key maps straight through (via_size -> --via-size, grid_step ->
+    # --grid-step). Without this alias `track=0.15` became `--track 0.15`,
+    # which argparse rejects with exit 2 -- and the tool reported that as
+    # "route failed" for every arm.
+    key = {"track": "track_width"}.get(key, key)
+    flag = "--" + key.replace("_", "-")
+    return [flag, val]
+
+
+def _score(board):
+    """The blocking count from board_score, or None when it cannot grade.
+
+    board_score is the authoritative metric: its `blocking` is
+    unrouted + broken + drc + undersized + floorplan + ..., and `unrouted`
+    leads. check_connected's "Unrouted nets" header is NOT the same number
+    and must not be substituted here.
+    """
+    try:
+        out = subprocess.run([sys.executable, SCORE, board],
+                             capture_output=True, text=True, timeout=3600)
+    except subprocess.TimeoutExpired:
+        return None
+    for line in out.stdout.splitlines():
+        if line.startswith("SCORE_JSON="):
+            try:
+                return json.loads(line[len("SCORE_JSON="):]).get("blocking")
+            except Exception:
+                return None
+    return None
+
+
+def _route(board, flags, out_path, timeout):
+    # route.py reads the .kicad_pro BESIDE ITS OUTPUT as the board's design
+    # rules (route.py:9341-9349 carries the input's siblings to the output
+    # only when the input HAS them). A stale project left at the output path
+    # therefore becomes an input: planting min_track_width 0.0762 beside
+    # ulx3s's output made the run route at 0.0762 instead of the 0.3 asked,
+    # and graded 31 instead of 30. Clear the siblings before every arm so
+    # each one starts from the board alone.
+    _base = os.path.splitext(out_path)[0]
+    for _ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
+        try:
+            os.remove(_base + _ext)
+        except OSError:
+            pass
+    cmd = [sys.executable, ROUTE, board, "--output", out_path] + flags
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True,
+                           timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return False, "timeout"
+    if r.returncode != 0 or not os.path.isfile(out_path):
+        return False, f"exit {r.returncode}"
+    return True, ""
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Route a board at several parameter sets; keep the best.")
+    ap.add_argument("board")
+    ap.add_argument("--out", required=True, help="where to write the winner")
+    ap.add_argument("--variants", nargs="+", default=DEFAULT_VARIANTS,
+                    help="key=value arms (default: track=0.3 track=0.15)")
+    ap.add_argument("--timeout", type=int, default=7200,
+                    help="per-variant route timeout, seconds")
+    ap.add_argument("--keep", metavar="DIR",
+                    help="keep every variant's board here for inspection")
+    args = ap.parse_args(argv)
+
+    if not os.path.isfile(args.board):
+        raise SystemExit(f"no such board: {args.board}")
+
+    tmp = tempfile.mkdtemp(prefix="best_of_")
+    results = []
+    try:
+        for i, variant in enumerate(args.variants):
+            flags = _parse_variant(variant)
+            out = os.path.join(tmp, f"v{i}.kicad_pcb")
+            print(f"[{i+1}/{len(args.variants)}] {variant} ...", flush=True)
+            ok, why = _route(args.board, flags, out, args.timeout)
+            if not ok:
+                print(f"    {variant}: route failed ({why})")
+                results.append((None, variant, out, why))
+                continue
+            score = _score(out)
+            print(f"    {variant}: blocking={score}")
+            results.append((score, variant, out, ""))
+
+        graded = [r for r in results if r[0] is not None]
+        if not graded:
+            print("no variant produced a gradeable board", file=sys.stderr)
+            return 1
+
+        # Lowest blocking wins; ties keep the EARLIER variant, so the
+        # default arm (listed first) is the tie-breaker and a run whose
+        # variants are equal reproduces the plain route exactly.
+        best = min(graded, key=lambda r: (r[0], args.variants.index(r[1])))
+        shutil.copyfile(best[2], args.out)
+        # route.py writes a SIBLING .kicad_pro beside its output, and
+        # board_score grades against that project's clearance. Copying only
+        # the .kicad_pcb left the winner without its project: tigard graded
+        # blocking=0 in the temp dir and 719 at the destination, because the
+        # destination had no .kicad_pro and the grader fell back to a
+        # different clearance. The project is part of the result.
+        _src_pro = os.path.splitext(best[2])[0] + ".kicad_pro"
+        if os.path.isfile(_src_pro):
+            shutil.copyfile(_src_pro,
+                            os.path.splitext(args.out)[0] + ".kicad_pro")
+        print(f"winner: {best[1]} (blocking={best[0]}) -> {args.out}")
+
+        if args.keep:
+            os.makedirs(args.keep, exist_ok=True)
+            for score, variant, path, _ in results:
+                if os.path.isfile(path):
+                    dst = os.path.join(args.keep,
+                                       variant.replace("=", "_") + ".kicad_pcb")
+                    shutil.copyfile(path, dst)
+        return 0
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
