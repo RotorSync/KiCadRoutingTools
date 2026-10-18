@@ -79,6 +79,7 @@ KRT_TOOL = {'scope': ['routing'], 'kind': 'actor'}
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -143,6 +144,23 @@ _NONDEFAULT_CLAMP_FIELDS = _NETCLASS_WRITABLE_FIELDS  # historical name, same se
 # `min_via_annular_width` already has. (That draft's call did pass that
 # particular entry; the point is that the next key of the same shape would have
 # depended on somebody remembering to.)
+def _floor6(value: float) -> float:
+    """Round a FLOOR down to 6 decimals, never up.
+
+    A floor is a lower bound the copper must meet, so rounding it UP can
+    put it above the copper the router just laid at exactly that value.
+    lvds_converter_dualclk: the router laid 0.554/3 = 0.18466666666666667
+    (the exact fab floor), the writeback stored round(..., 6) = 0.184667,
+    and board_score then flagged 4 tracks as undersized by 3.3e-7 mm --
+    0.33 nanometres. The board failed its own rule because the rule was
+    rounded the wrong way.
+
+    Rounding DOWN keeps the stored floor at or below every track that
+    meets the true floor, which is what a lower bound means.
+    """
+    return math.floor(float(value) * 1e6) / 1e6
+
+
 _RULE_KEYS = frozenset({
     "min_clearance", "min_hole_clearance", "min_hole_to_hole",
     "min_copper_edge_clearance", "min_track_width", "min_connection",
@@ -1485,7 +1503,10 @@ def apply_targets_to_project(proj: dict, targets: dict, sev_plan: dict,
             continue          # #900: class_clearance is not a KiCad rule name
         if target is None:
             continue
-        target = round(float(target), 6)
+        # A floor rounds DOWN: see _floor6. Rounding up here stored a
+        # min_track_width above the track the router laid at that exact
+        # value, and the board failed its own rule by 0.33 nanometres.
+        target = _floor6(target)
         cur = rules.get(key)
         if key in REPO_RULE_KEYS:
             # A repo-private rule KiCad's save may have dropped: decide on the
