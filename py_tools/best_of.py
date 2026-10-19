@@ -95,7 +95,13 @@ SCORE = os.path.join(HERE, "board_score.py")
 # On interf_u_unrouted this arm gives 70 vias vs the default 73. Small, and
 # the other two orderings are worse (bus 83, inside_out 105), so it is an
 # arm rather than a default.
-DEFAULT_VARIANTS = ["track=0.3", "track=0.15", "via_cost=150",
+# The FIRST arm must pass NO flags. It is the board's own defaults, and it
+# is what the tool falls back to when every other arm is worse. It used to
+# be "track=0.3", which forces --track-width 0.3 over whatever the board
+# declares: on fanout_output1 that alone turns 17 blocking into 39, so the
+# tool was reporting a baseline worse than the router it wraps. A bare
+# "default" arm is the only honest floor.
+DEFAULT_VARIANTS = ["default", "track=0.15", "via_cost=150",
                     "layer_costs=1.0,1.0", "via_cost=2000",
                     "grid_step=0.05", "via_cost=2000+ordering=original"]
 
@@ -111,6 +117,10 @@ def _parse_variant(text):
     210 vias on interf_u_unrouted and via_cost=2000 alone gives 73, but the
     two together give 70 -- the arm has to be able to say both.
     """
+    # "default" is the board's own settings: no flags at all. It is the
+    # floor every other arm is measured against, so it must be expressible.
+    if text == "default":
+        return []
     if "=" not in text:
         raise SystemExit(f"variant {text!r} is not key=value")
     if "+" in text:
