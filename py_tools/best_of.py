@@ -227,7 +227,16 @@ def main(argv=None):
         # default arm (listed first) is the tie-breaker and a run whose
         # variants are equal reproduces the plain route exactly.
         best = min(graded, key=lambda r: (r[0], args.variants.index(r[1])))
-        shutil.copyfile(best[2], args.out)
+        # Write ATOMICALLY: copy to a temp name beside the destination, then
+        # rename. A plain copyfile leaves a partially-written .kicad_pcb at
+        # the destination if the process is killed mid-copy (a 3600s timeout
+        # on a large board does exactly that), and a grader run against that
+        # half-file reports FAIL -- indistinguishable from a routing failure.
+        # flat_hierarchy reported FAIL in the round-172 sweep and scores 0/0
+        # when graded afterwards.
+        _tmp_out = args.out + ".partial"
+        shutil.copyfile(best[2], _tmp_out)
+        os.replace(_tmp_out, args.out)
         # route.py writes a SIBLING .kicad_pro beside its output, and
         # board_score grades against that project's clearance. Copying only
         # the .kicad_pcb left the winner without its project: tigard graded
