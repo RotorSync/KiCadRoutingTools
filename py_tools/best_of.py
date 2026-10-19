@@ -88,16 +88,36 @@ SCORE = os.path.join(HERE, "board_score.py")
 # size but NEVER grid step (net_rescue._escalation_ladder), so a pad the
 # coarse grid cannot reach is never retried at a finer one -- this arm is
 # that retry. It costs vias (252 vs 307 on that board) and is slower.
+# ordering=original  route nets in file order instead of MPS crossing order.
+# Round 165: /PC-A6 is routed 47th of 110 under MPS, by which time earlier
+# nets occupy the F.Cu corridor its clean path needs; routed alone it takes
+# 13 segs / 0 vias / 69.5mm, on the full board 18 segs / 6 vias / 83.8mm.
+# On interf_u_unrouted this arm gives 70 vias vs the default 73. Small, and
+# the other two orderings are worse (bus 83, inside_out 105), so it is an
+# arm rather than a default.
 DEFAULT_VARIANTS = ["track=0.3", "track=0.15", "via_cost=150",
                     "layer_costs=1.0,1.0", "via_cost=2000",
-                    "grid_step=0.05"]
+                    "grid_step=0.05", "via_cost=2000+ordering=original"]
 
 
 def _parse_variant(text):
     """`track=0.15` -> ["--track-width", "0.15"]. Unknown keys are passed
-    through as --<key> so a caller can vary anything route.py accepts."""
+    through as --<key> so a caller can vary anything route.py accepts.
+
+    Several keys may be combined with `+`: `via_cost=2000+ordering=original`
+    -> ["--via-cost", "2000", "--ordering", "original"]. A comma is NOT the
+    separator because a comma is already the LIST separator inside one value
+    (`layer_costs=1.0,1.0`). Combining matters: ordering=original alone gives
+    210 vias on interf_u_unrouted and via_cost=2000 alone gives 73, but the
+    two together give 70 -- the arm has to be able to say both.
+    """
     if "=" not in text:
         raise SystemExit(f"variant {text!r} is not key=value")
+    if "+" in text:
+        out = []
+        for part in text.split("+"):
+            out.extend(_parse_variant(part))
+        return out
     key, val = text.split("=", 1)
     # `track` is the short spelling of route.py's --track-width; every other
     # key maps straight through (via_size -> --via-size, grid_step ->
