@@ -601,7 +601,9 @@ on the corpus.
 | `net_clearance_floor` | `None` | Routing-side floor (max class clearance among the nets being routed this call); set by `set_net_clearances()` |
 | `layer_clearances` | `{}` | `{layer_name: mm}` — per-layer clearance from the board's `.kicad_dru` custom rules (#498). **Replacement** semantics, mirroring KiCad's precedence: on a ruled layer the value replaces the net/class-resolved pair clearance for every pair there (it may tighten *or* relax); unruled layers keep the normal resolution. Auto-read engine-side from the sibling `.kicad_dru` by **every routing step** — `batch_route`/`batch_route_diff_pairs`, plane create/repair, BGA/QFN fanout, oracle sub-routes (`kicad_dru.install_layer_clearances`, fab-floor pinned; path discovery via `PCBData.source_path` where the engine signature has no `input_file`) — there is deliberately **no CLI flag and no GUI control**; the rules file is the single source of truth and `check_drc`/staged kicad-cli grade from the same file. Resolve via `layer_clearance(layer, fallback)`; stack-spanning pairs (via barrels) use `stack_clearance(fallback)` = max over the rules and the fallback. Empty map = byte-identical to no rules |
 | `board_copper_layers` | `[]` | The BOARD's copper layer list the `layer_clearances` map was expanded over, recorded by `kicad_dru.install_layer_clearances`. `pad_pair_clearance` resolves a `*.Cu` pad's shared layers over it, as `check_drc` does (a pad on an unrouted, unruled inner layer keeps its class value); `layers` stands in when it is empty |
-| `track_clearances` | `{}` | `{net_id: mm}` — the track-to-track channel (#735): the effective per-obstacle map computed from the board's `.kicad_dru` TRACK-scoped rules (`A.NetClass=='X' && B.NetClass!='X' && A.Type=='track' && B.Type=='track'`) over THIS call's routed set. Applied by `track_obstacle_clearance(net_id, resolved)` — **raise-only** over the fully-resolved pair value, seg-vs-seg obstacle expansion only (pads/vias exempt), per-layer like every segment stamp. Auto-read engine-side (`kicad_dru.install_track_clearances`, same no-flag convention as `layer_clearances`); an explicit dict (tests/GUI) wins and stops the auto-read. Empty map short-circuits to byte-identical behavior. The PLACEMENT side reads the same rules pair-EXACTLY rather than through this map (`kicad_dru.track_pair_clearance`, the resolver `check_drc` and `placement/fanout_clearance`'s connector gate both call since #735); `kicad_dru.board_track_rules(pcb_data)` is the quiet reader for an engine that has no `GridRouteConfig` |
+| `track_clearances` | `{}` | `{net_id: mm}` — the track-to-track channel (#735): the effective per-obstacle map computed from the board's `.kicad_dru` TRACK-scoped rules (`A.NetClass=='X' && B.NetClass!='X' && A.Type=='track' && B.Type=='track'`) over THIS call's routed set. Applied by `track_obstacle_clearance(net_id, resolved)` — **raise-only** over the fully-resolved pair value, seg-vs-seg obstacle expansion only (pads/vias exempt), per-layer like every segment stamp. Auto-read engine-side (`kicad_dru.install_track_clearances`, same no-flag convention as `layer_clearances`); an explicit dict (tests/GUI) wins and stops the auto-read. Empty map short-circuits to byte-identical behavior. The PLACEMENT side reads the same rules pair-EXACTLY rather than through this map (`kicad_dru.track_pair_clearance`, the resolver `check_drc` and `placement/fanout_clearance`'s connector gate both call since #735); `kicad_dru.board_track_rules(pcb_data)` is the quiet reader for an engine that has no `GridRouteConfig`. A "keep pairs apart" rule (`!AB.isCoupledDiffPair()`, #1295) and a rule's `(layer ...)` clause are read too; this map prices both on every net and layer they could bind (see below) |
+| `track_partner_clearances` | `{}` | `{frozenset({P, N}): mm}` -- with a "keep pairs apart" track rule (#1295), the pair-exact track-rule value of every diff pair KiCad couples by name (`kicad_dru.coupled_net_pairs`), which `pair_clearance(P, N, kind='track')` reads instead of `track_clearances` (that map raises the partner too). Engine-computed by `kicad_dru.install_track_clearances`; empty on its explicit-dict path (a nested sub-run) and on a board without such a rule, where it is inert |
+| `coupled_pair_clearances` | `{}` | `{frozenset({P, N}): {'track': {layer: mm}, 'layer': {layer: mm}, 'stack': mm or None}}` — each diff pair's P<->N clearance where a `.kicad_dru` coupled-pair rule (`AB.isCoupledDiffPair()` ANDed into a clearance rule) is what KiCad grades it at (#1293), by `pair_clearance` kind; a layer is listed only where that rule governs it. Engine-computed by `batch_route_diff_pairs` (`route_diff.coupled_pair_floors`), read first by `pair_clearance`; no CLI flag and no GUI control, the rules file is the source. Empty map is inert |
 | `rules` | `None` | The board's design rules resolved in **KiCad's own order** (`design_rules.DesignRules`), which the three maps above are being migrated onto (#530). Installed engine-side by `kicad_dru.install_layer_clearances` for both fronts, from the sibling `.kicad_pro` + `.kicad_dru` (`DesignRules.from_project`) or the live board (`from_pcbnew`) — same no-flag convention as `layer_clearances`. Carries `board_min` (the board's `min_*` constraints), `classes`, per-net `memberships`, the parsed custom `rules`, and the active `fab_floor`. `floor(kind, net_id, layer, type=)` is the smallest value DRC accepts for a kind on that net/layer (fab floor applied, `None` when nothing declares one) and backs `config.size_floors(...)`; `draw_size(...)` is the size to DRAW (explicit CLI value, else resolved class/rule `opt`, clamped into `[min, max]`; `diff_pair=<pair name>` resolves a coupled-pair member, whose class track width is the class `diff_pair_width`, as KiCad's `inDiffPair` implicit rule has it). **`None` means "no rules declared" and every consumer must treat it as such** — a board with neither sibling still builds a table rather than inventing a Default class. The #498/#530 clearance caps reach `rules.min_clearance` ONLY (#900): the net classes keep the clearance the board was routed to. `rules.net_keepouts` holds the net-filtered keep-outs its `disallow` rules on named rule areas define (`net_keepouts.derive_area_keepouts`, run by `install_design_rules`; each honoured rule's `honoured` says what, and `unsupported()` stops listing it), which the engines attach to the board and stamp per bound net |
 
 #### Cross-class clearance (KiCad `max(classA, classB)`)
@@ -662,7 +664,9 @@ is graded by `check_drc` at the pair's own value instead, and these methods retu
   `max(base or clearance, class A, class B)`, then by `kind`: `'layer'` applies the
   `.kicad_dru` rule for `layer` (replacement, as `check_drc`'s `_pair_cl`); `'track'`
   additionally raises it by the #735 track rule (track vs track); `'stack'` is the max
-  over the layer rules (via vs via). Net-0 copper takes the widest track rule.
+  over the layer rules (via vs via). Net-0 copper takes the widest track rule. A diff
+  pair's P against its own N, on a layer a coupled-pair rule governs
+  (`coupled_pair_clearances`, #1293), is that rule's value instead.
 - `pad_pair_clearance(pad, other_net, layer=None, *, other_pad=None, base=None)` — the
   same against a pad: the layer rule on `layer` (a track), else the max over the copper
   layers the two share (a via, or `other_pad`), then the pad / footprint override, which
@@ -670,8 +674,8 @@ is graded by `check_drc` at the pair's own value instead, and these methods retu
   `pad_pair_clearance_before_override(...)` stops short of the override, for a site that
   keeps its own override handling.
 - `max_pair_clearance(base=None)` — an upper bound over every pair: the radius a
-  prefilter must reach. `pair_clearance_inert()` is True when no class map, layer rule
-  or track rule is installed, so a hot loop can keep its flat term.
+  prefilter must reach. `pair_clearance_inert()` is True when no class map, layer rule,
+  track rule or coupled-pair rule is installed, so a hot loop can keep its flat term.
 - `net_clearances_by_name(nets)` — the class map keyed by net NAME, for a consumer that
   re-parses a board whose net ids may differ (the KiCad oracle; on the GUI path its
   board is a pcbnew save that numbers nets afresh, #1133/#1137).
@@ -687,6 +691,37 @@ the coupling gap to the clearance (#441), the pair's class (#530) and the widest
 It raises the gap before the `--impedance` solve and again per pair, and never
 lowers it. The P/N self-checks, the #318 neck and the intra-pair meander price the
 partner at `pair_clearance(P, N, layer)`.
+
+The one exception is a pair a **coupled-pair rule** grades (#1293): a `.kicad_dru`
+clearance rule whose condition ANDs in `AB.isCoupledDiffPair()`, such as
+`AB.isCoupledDiffPair() && A.hasNetclass('USB')`, which is how KiCad lets a pair couple
+tighter than the clearance everything else keeps. Where that rule is the one KiCad
+grades the pair's P against its N at on every layer the pair may route on
+(`DesignRules.coupled_pair_clearance`: the last matching rule, conditions tried in both
+orders as KiCad does), the pair's gap is the gap asked for floored at that rule alone,
+not at #441 / #530 / #1145 (`route_diff.coupled_pair_floors`). The engine installs the
+governed layers as `coupled_pair_clearances` (`{frozenset({P, N}): {'track': {layer:
+mm}, 'layer': {layer: mm}, 'stack': mm}}`), which `pair_clearance` reads first;
+`check_drc` grades the pair at the same value per item type; and the DRC writeback
+caps `rules.min_clearance` at the rule (`kicad_dru.min_rule_clearance`), because KiCad
+grades a pair's gap at max(that minimum, the class `diff_pair_gap`).
+
+The negated form is KiCad's **"keep pairs apart"** rule (#1295), e.g. `A.NetClass ==
+'100Ohm-diff' && !AB.isCoupledDiffPair() && A.Type == 'Track' && B.Type == 'Track'`: a
+class member's track keeps the rule's clearance from every other track except its own
+partner. It is a track rule (`kicad_dru.TrackRule`, `except_coupled=True`), and so may
+carry a `(layer ...)` clause (`layer_clause`). The partner is decided on the NAMES by
+KiCad's `MatchDpSuffix` (`kicad_dru.nets_coupled`): a pair this tool detects under
+another convention (`_DP`/`_DM`) is no pair to KiCad, and the rule binds it. The
+per-net `track_clearances` map cannot exempt one net for one other, so it prices the
+partner too and ignores the layer clause (it over-blocks, never under-blocks); the
+pair-exact readers -- `check_drc`, `placement/fanout_clearance`'s connector gate, #1145's
+`pair_gap_rule_floor`, and `pair_clearance(P, N, kind='track')` through
+`track_partner_clearances` -- apply both. A nested sub-run handed its parent's map has no
+partner map and prices P<->N at the per-net value. `A.inDiffPair('pattern')` is
+evaluated by the resolver as KiCad's `inDiffPairFunc`, so a layer-scoped `track_width`
+rule conditioned on it sets the pair's per-layer width; no consumer reads a
+`.kicad_dru` `diff_pair_gap` rule yet, whatever its condition.
 
 ```python
 from routing_config import GridRouteConfig
