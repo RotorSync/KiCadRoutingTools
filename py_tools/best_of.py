@@ -196,11 +196,17 @@ def _expand_layer_costs(board, flags):
     while j < len(flags) and not flags[j].startswith("--"):
         vals.append(flags[j])
         j += 1
-    if len(vals) != 1:
-        return flags  # already explicit; leave it alone
     n = _board_layer_count(board)
     if not n or n < 2:
         return flags
+    if len(vals) == n:
+        return flags  # already correct for this board
+    if len(vals) == 1:
+        return flags[:i + 1] + [vals[0]] * n + flags[j:]
+    # A fixed multi-value list (the "1.0,1.0" arm) is a 2-layer assumption.
+    # On a board with a different layer count it is not a measurement, it is
+    # an error: route.py exits 1 with "got 2 value(s)". Repeat the FIRST
+    # value so the arm still means "every layer costs the same".
     return flags[:i + 1] + [vals[0]] * n + flags[j:]
 
 
