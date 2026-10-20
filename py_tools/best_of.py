@@ -44,6 +44,7 @@ route at all.
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -171,6 +172,38 @@ def _score(board):
     return None
 
 
+def _board_layer_count(board):
+    """Number of copper layers the board declares, or None if unreadable."""
+    try:
+        with open(board, "r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(400000)
+    except OSError:
+        return None
+    m = re.search(r"\(layers\b(.*?)\n\s*\)", head, re.S)
+    if not m:
+        return None
+    # Copper layers are the ones named *.Cu; "*.Cu" is a wildcard, not a layer.
+    return len(re.findall(r'\(\s*\d+\s+"[^"]*\.Cu"', m.group(1)))
+
+
+def _expand_layer_costs(board, flags):
+    """`--layer-costs 1.0` -> one value per routing layer on this board."""
+    if "--layer-costs" not in flags:
+        return flags
+    i = flags.index("--layer-costs")
+    vals = []
+    j = i + 1
+    while j < len(flags) and not flags[j].startswith("--"):
+        vals.append(flags[j])
+        j += 1
+    if len(vals) != 1:
+        return flags  # already explicit; leave it alone
+    n = _board_layer_count(board)
+    if not n or n < 2:
+        return flags
+    return flags[:i + 1] + [vals[0]] * n + flags[j:]
+
+
 def _route(board, flags, out_path, timeout):
     # route.py reads the .kicad_pro BESIDE ITS OUTPUT as the board's design
     # rules (route.py:9341-9349 carries the input's siblings to the output
@@ -185,6 +218,12 @@ def _route(board, flags, out_path, timeout):
             os.remove(_base + _ext)
         except OSError:
             pass
+    # --layer-costs needs ONE VALUE PER ROUTING LAYER, so a fixed
+    # "1.0,1.0" arm is invalid on any board that is not 2-layer: orangecrab
+    # (6 layers) exits 1 with "got 2 value(s)", and the arm is silently
+    # skipped. Expand a single-value layer_costs arm to the board's own
+    # layer count so the arm means the same thing on every board.
+    flags = _expand_layer_costs(board, flags)
     cmd = [sys.executable, ROUTE, board, "--output", out_path] + flags
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
