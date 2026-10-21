@@ -41,6 +41,10 @@ USAGE
 Exit code is 0 when a variant was written, 1 when every variant failed to
 route at all.
 """
+#: #937 registry: which door(s) show this tool, and whether it changes
+#: the board. Read by krt_registry.py -- by AST, never imported.
+KRT_TOOL = {'scope': ['routing', 'combined'], 'kind': 'instrument'}
+
 import argparse
 import json
 import os
