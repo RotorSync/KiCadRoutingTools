@@ -223,6 +223,15 @@ def _expand_layer_costs(board, flags):
     return flags[:i + 1] + [vals[0]] * n + flags[j:]
 
 
+def _sibling_exts():
+    """The canonical sibling list, from copy_board (test_711 holds every
+    consumer to it). Imported lazily so `--help` works without py_router on
+    the path."""
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "py_router"))
+    from copy_board import SIBLING_EXTS
+    return SIBLING_EXTS
+
+
 def _route(board, flags, out_path, timeout):
     # route.py reads the .kicad_pro BESIDE ITS OUTPUT as the board's design
     # rules (route.py:9341-9349 carries the input's siblings to the output
@@ -231,8 +240,12 @@ def _route(board, flags, out_path, timeout):
     # ulx3s's output made the run route at 0.0762 instead of the 0.3 asked,
     # and graded 31 instead of 30. Clear the siblings before every arm so
     # each one starts from the board alone.
+    # The sibling list is copy_board.SIBLING_EXTS, not a hand-written tuple:
+    # tests/test_711_sibling_lists.py holds every consumer to the one list,
+    # and a local copy silently misses a sibling added later (the design
+    # brief, .design-brief.json, is the one that would have been missed).
     _base = os.path.splitext(out_path)[0]
-    for _ext in (".kicad_pro", ".kicad_prl", ".kicad_dru"):
+    for _ext in _sibling_exts():
         try:
             os.remove(_base + _ext)
         except OSError:
