@@ -108,10 +108,16 @@ SCORE = os.path.join(HERE, "board_score.py")
 # ulx3s 6->24, glasgow 3->7, routed_output 6->13 (loses). It is a big win
 # where it wins and a real loss where it loses, so it is an ARM, not a
 # default -- best_of picks per board.
+# The via-economy arm: a higher via cost plus a weaker layer-direction
+# preference. Measured on the boards where KRT used 3-5x FreeRouting's
+# vias: interf_u_unrouted 199->89, interf_u_unrouted_placed 185->93,
+# sonde_u 16->0, flat_hierarchy 39->6, all at 0 blocking. tigard 154->163
+# (the one regression), so it is an ARM, not a default.
 DEFAULT_VARIANTS = ["default", "track=0.15", "via_cost=150",
                     "layer_costs=1.0,1.0", "via_cost=2000",
                     "grid_step=0.05", "via_cost=2000+ordering=original",
-                    "grid_step=0.05+clearance=0.15+track=0.15"]
+                    "grid_step=0.05+clearance=0.15+track=0.15",
+                    "via_cost=500+direction_preference_cost=100"]
 
 
 def _parse_variant(text):
