@@ -102,9 +102,16 @@ SCORE = os.path.join(HERE, "board_score.py")
 # declares: on fanout_output1 that alone turns 17 blocking into 39, so the
 # tool was reporting a baseline worse than the router it wraps. A bare
 # "default" arm is the only honest floor.
+# The fine-pitch arm is the router's OWN hint, printed when a BGA cannot
+# escape: "--grid-step 0.05 --clearance 0.15 --track-width 0.15". Measured
+# on the five BGA boards: orangecrab 91->67, haasoscope 42->16 (wins),
+# ulx3s 6->24, glasgow 3->7, routed_output 6->13 (loses). It is a big win
+# where it wins and a real loss where it loses, so it is an ARM, not a
+# default -- best_of picks per board.
 DEFAULT_VARIANTS = ["default", "track=0.15", "via_cost=150",
                     "layer_costs=1.0,1.0", "via_cost=2000",
-                    "grid_step=0.05", "via_cost=2000+ordering=original"]
+                    "grid_step=0.05", "via_cost=2000+ordering=original",
+                    "grid_step=0.05+clearance=0.15+track=0.15"]
 
 
 def _parse_variant(text):
