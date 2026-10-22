@@ -89,7 +89,7 @@ def _seg_foreign_pad_dist_batch(pcb_data, net_ids, x1s, y1s, x2s, y2s, layer,
             sy = y1s[i] + (y2s[i] - y1s[i]) * _t
             best_custom[i] = _custom_pad_min_dist(
                 custom, int(nids_arr[i]), list(zip(sx.tolist(), sy.tolist())),
-                base_clearance)
+                base_clearance, window=window)
     if cx.size == 0:
         return best_custom
     R = window
