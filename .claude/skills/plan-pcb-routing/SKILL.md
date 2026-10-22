@@ -44,7 +44,10 @@ The tools are of two kinds, and the difference decides how you use one:
 `tests/stress/kicad_drc_compare.py` grades the board with KiCad's own DRC beside
 `check_drc` and names the copper findings only one of them makes. It was never run
 in run 29, where KiCad's DRC was the only channel that saw copper against a
-part's own net-0 tab (#962, #994). It needs `kicad-cli`,
+part's own net-0 tab (#962, #994). It also reports KiCad's `connection_width`
+webs and `starved_thermal` spokes on lines of their own (`connwidth=`,
+`thermal=`; #406, #1334). Neither is part of its CONSISTENT verdict or its
+exit code, so read them before calling a board done. It needs `kicad-cli`,
 and `krt_registry` does not list it because it lives under `tests/`. Without
 `kicad-cli` it prints SKIP and `NOT RUN`, compares 0 boards and exits 2: record
 that as NOT RUN, never as agreement.
@@ -230,8 +233,16 @@ step, confirm the geometry actually has that problem:
    without fanout.
 2. **Wide-pitch SMD (>=1.27mm) perimeter part?** → No fanout; plain routing
    handles it.
-3. **Interior pads at fine pitch (<=0.6mm), or a perimeter at <=0.65mm with
-   many pads?** → Yes, fanout genuinely helps (this is the boxed-in case).
+3. **Interior pads at fine pitch (<=0.6mm)?** → Yes, fanout is needed: those
+   pads are boxed in, and ordinary routing cannot reach them (Step
+   5a-tuned-ii). **A perimeter at <=0.65mm with many pads (QFN/QFP)?** → A
+   candidate only. Every perimeter pad faces outward, so the router can
+   reach it without a fanout; the stubs only commit each escape in advance,
+   and that can cost more than it saves. On one board an LQFP-48 at 0.5 mm
+   routed worse with `qfn_fanout.py` than without, the chain otherwise the
+   same (blocking 30 vs 25, vias 77 vs 70). Route the chain with and without
+   the perimeter fanout and keep it only when it routes better (blocking,
+   then vias); one board is not enough to say which way it usually goes.
    **"Fine-pitch" is not one number in this file, and no sentence should be read
    as if it were.** It is the FANOUT trigger at <=0.6 mm interior / <=0.65 mm
    perimeter — the predicate in the code block above, the only executable one —
@@ -586,8 +597,11 @@ Use the printed flags as-is:
   is impedance-controlled, ALSO pass `--impedance <ohms>`: the router derives the
   width from the stackup and clamps it to the floor, so the target impedance is
   **maintained** while the geometry stays as small as it can. **When a pair fails
-  or falls back** — `route_diff.py`'s `JSON_SUMMARY` lists it in `failed_diff_pairs`
-  or `single_ended_diff_pairs`, or DRC shows an intra-pair / via-via graze — re-run
+  or falls back** — `route_diff.py`'s `JSON_SUMMARY` lists it in `failed_diff_pairs`,
+  `single_ended_diff_pairs` or `uncoupled_diff_pairs` (#1303: routed, but the copper
+  it ships is not coupled -- members on separate layers; route_diff reads this off
+  the board, not off its own result, and does not protect such a pair, so a retry
+  may rip it), or DRC shows an intra-pair / via-via graze — re-run
   the failing pairs with **smaller track width, smaller gap, AND smaller vias**
   (`--via-size`/`--via-drill` toward the fab via floor). A tighter track+gap fits a
   narrower channel, and smaller vias fit a tight pad pitch (measured: lumenpnp
@@ -623,7 +637,14 @@ Use the printed flags as-is:
   track at 0.2 mm clearance) — the same board escapes **all** balls at the 0.1 mm
   floor. So don't gate on pitch: gate on whether balls actually dropped.
   `bga_fanout.py` and `qfn_fanout.py` both end with a `JSON_SUMMARY: {...}` line
-  giving `requested`/`escaped`/`failed`/`unescaped_nets`. **After every fanout, parse it;
+  giving `requested`/`escaped`/`failed`/`unescaped_nets` (a net with one pad on the
+  whole board -- an NC pin -- is skipped by both and counted in `skipped_nc`, never
+  in `requested`; #122, #1342). A net counts in `failed`/`unescaped_nets` only
+  while one of its balls/pads has NO escape copper: a multi-ball rail whose one
+  given-up escape's ball is still served (another route, a strap, a via) has
+  escaped. `qfn_fanout.py` lists escaped nets it flagged -- chiefly stub tips that
+  end too close to a neighbour's (its `endpoint pairs too close` WARNING) -- as
+  `flagged_escaped_nets`, not as failures. **After every fanout, parse it;
   if `failed > 0` (escaped < requested), re-run the fanout with `--clearance` at
   the manufacturing floor** (never below it — the floor is the rule the human
   board passes DRC against, so tightening board-wide is manufacturable and needs
@@ -632,13 +653,17 @@ Use the printed flags as-is:
   to signal routing with `failed > 0` unexpected — those balls are dropped from the
   output and will fail later as "no rippable blockers".
 - **Also check `drc_grazes` (even when `failed == 0`).** The summary's
-  `drc_grazes` (graded at the fanout `--clearance`) reports sub-clearance grazes the
+  `drc_grazes` (graded at the floor the fanout writes back: its `--clearance`, or
+  for `qfn_fanout` the lowest rung a pad escalated to, #1328) reports sub-clearance grazes the
   escape left in the output: `via_segment` / `pad_via` are the #130 classes (an
   escape via too close to a foreign track or pad), `segment_segment` is the #179
   class (two escape **stubs** grazing — typically the 45° fans of two adjacent pads
   of a tight-pitch diff pair, e.g. 0.4 mm-pitch QFN, clipping at the wrist),
-  `total` is all DRC violations. A *successful* fanout (every ball/pad escaped) can
-  still leave many of these — they're not caught by `failed`. **If any
+  `total` is all of them. Every class counts only violations that copper THIS
+  fanout laid takes part in (`scope`): an earlier step's grazes are not this
+  step's to fix, and a re-run of this fanout cannot clear them. A *successful*
+  fanout (every ball/pad escaped) can still leave many of these — they're not
+  caught by `failed`. **If any
   `drc_grazes` class > 0 and there is headroom above the fab floor, re-run the
   fanout stepping toward — never below — the floor:**
   - `via_segment` / `pad_via` (#130): smaller **`--via-size` / `--via-drill`**
@@ -1201,7 +1226,10 @@ added to the plane step's `--nets`, ending with 0/23 pads connected while the ru
 reported success.
 
 **The invariant: every routable net (≥2 pads, not no-connect) must be claimed by
-exactly one stage. A net excluded from any stage MUST be claimed by a later one.**
+a stage. A net a route step excludes (`!X`) MUST be claimed by another: Step
+2b's impedance pass, or a LATER route step whose `--nets` takes it.** A claim
+before the exclusion does not count: the last route step to see a net is the
+one whose in-run finalize answers for it.
 
 Before running any command, write the net-handling ledger and reconcile it
 mechanically — do not eyeball it:
@@ -1212,28 +1240,42 @@ mechanically — do not eyeball it:
      in-run finalize taps whatever fill can't reach)
    - `diff-pair route` — detected pairs
    - `impedance SE route (Step 2b)` — single-ended controlled-impedance nets (RF/antenna
-     50 ohm, DDR SSTL 40 ohm); the ONLY nets excluded from the route step
-   - `pour` — nets the plane step pours; they are ALSO in the route step (see above)
+     50 ohm, DDR SSTL 40 ohm); the only nets the route step excludes for good
+   - `pour` — nets the plane step pours; they are ALSO in the route step (see above).
+     In Step 8's pour-last flow the signal step, which runs before that pour
+     exists, may leave the poured net out (`--nets "*" "!GND"`), and the
+     closing route step after the pour claims it
    - `wide trace` — power carried via `--power-nets` widths (never excluded)
 
-2. **Diff the pattern lists (#562 rules).** Two checks, and note that the old
+2. **Diff the pattern lists (#562 rules).** Three checks, and note that the old
    "every poured net must be excluded" rule is now exactly backwards — a
-   poured net that is missing from the route step is the bug, because nothing
-   then welds its pads to the pour:
-   - the route step's exclusions MUST equal the Step-2b impedance set;
+   poured net that no route step after its pour claims is the bug, because
+   nothing then welds its pads to the pour:
+   - every net a route step excludes is a Step-2b impedance net or is claimed
+     by a LATER route step;
+   - every Step-2b impedance net is excluded from a route step;
    - every poured net MUST appear in the route step's `--power-nets` (that is
      where the finalize's taps and welds get their width).
    ```python
-   route_exclusions = {"RF"}                    # the !X you will pass route.py
-   plane_nets       = {"GND", "+3V3"}           # the --nets you pass route_planes.py
-   impedance_se     = {"RF"}                    # nets routed in Step 2b (route.py --impedance)
-   power_nets       = {"GND", "+3V3"}           # the --power-nets on the route step
-   orphans = route_exclusions ^ impedance_se
+   from fnmatch import fnmatchcase
+   route_steps  = [["*", "!RF"]]              # each route.py step's --nets, in plan order
+   plane_nets   = {"GND", "+3V3"}             # the --nets you pass route_planes.py
+   impedance_se = {"RF"}                      # nets routed in Step 2b (route.py --impedance)
+   power_nets   = {"GND", "+3V3"}             # the --power-nets on the route steps
+   def claims(step, net):                     # the router's order: includes add, "!" removes
+       return (not any(p[0] == "!" and fnmatchcase(net, p[1:]) for p in step)
+               and any(p[0] != "!" and fnmatchcase(net, p) for p in step))
+   excluded = [{p[1:] for p in step if p[0] == "!"} for step in route_steps]
+   orphans = {n for i, ex in enumerate(excluded) for n in ex - impedance_se
+              if not any(claims(later, n) for later in route_steps[i + 1:])}
    assert not orphans, f"Net-coverage gap: {sorted(orphans)} handled by no stage"
+   unexcluded = impedance_se - set().union(*excluded)
+   assert not unexcluded, f"Step 2b nets no route step excludes: {sorted(unexcluded)}"
    unsized = plane_nets - power_nets
    assert not unsized, f"Poured but no route-step width: {sorted(unsized)}"
    ```
-   Do not proceed until both are empty.
+   Do not proceed until all three are empty. `route_plan_check.py` R14 runs
+   the same checks on the emitted plan (Step 9).
 
 3. **Secondary grounds / split rails** (`AGND`, `GNDA`, `DGND`, `VREF`, or any rail
    tied to its parent through a single 0Ω resistor or ferrite bead — find the tie
@@ -1377,6 +1419,25 @@ python3 -X utf8 py_router/route_planes.py board.kicad_pcb board_step1.kicad_pcb 
     --nets GND VCC \
     --plane-layers B.Cu F.Cu \
     2>&1 | tee /tmp/step1_pour.txt
+
+**A pour the board already has.** A same-net pour on a layer of this run is
+replaced with this run's settings, not its own. The run lists every setting
+that changes under `Replaced '<net>' pour on <layers>`, and in
+`JSON_SUMMARY.zone_replacements` (#1329). The usual one is the pad
+connection: route_planes pours solid unless `--thermal-relief` is given, so a
+designer's thermal-relief pour comes back solid, which matters on a
+hand-soldered through-hole board. Before the pour, look for existing pours on
+the plane nets. If the designer's pour should stay as drawn (its outline,
+connection style or clearance), add `--skip-existing-zones` for that step. If
+it should be replaced but keep thermal relief, add `--thermal-relief`. Then
+check the listed changes.
+
+A multi-layer pour, such as `(layers "F.Cu" "B.Cu")`, is ONE zone and is
+replaced only when this run pours the net on every layer it covers (#1299), so
+name them all (`--nets GND GND --plane-layers F.Cu B.Cu`). If the run pours
+only some of them, it prints `WARNING: ... cannot be replaced` and keeps the
+old pour under the new zone. Read that line, and re-run with the layers it
+names.
 
 **Zone clearance is a MINIMUM-ALLOWED, not a target — never pass a
 `--zone-clearance` larger than the routed clearance.** The default already
@@ -1770,7 +1831,10 @@ since been reverted (item 2).
    (SEQ-negotiated global plan + potential attraction + river packing +
    finalize re-audit. These are env knobs today, so they ride the
    redo-manifest form of the plan but NOT the GUI plan JSON — see the
-   promotion note in Step 9.)
+   promotion note in Step 9. The recorder writes the knobs a step ran
+   with as that same `NAME=value` prefix on its `redo_commands.sh` line,
+   `redo_stress_test.py` applies it to the replayed step, and
+   `manifest_to_plan.py` names every knob its plan steps drop, #1302.)
    **This stack is bundle-measured only.** Its evidence is the 62 → 23
    bundle above (which also carried direction preference 5, the small
    features and the layer pricing) and #589's merge gate, which replayed the 15 skill plans
@@ -2094,7 +2158,9 @@ after the signal steps — the pour flows around existing copper; 80% of human
 `route.py --nets "*"` at the signal steps' parameters: a late pour connects
 nothing until that step's in-run finalize welds it (see "End every chain on
 route.py"; never `repair_planes.py`, which repairs at the board's class via
-and track, not the chain's sizes). Power rails as pours are a minority
+and track, not the chain's sizes). The signal steps may leave GND out
+(`--nets "*" "!GND"`) or keep it; either way that closing step is the one
+that claims GND (Step 5b, R14). Power rails as pours are a minority
 practice on 2-layer (≈38% of human boards) — pour them too when there's room,
 but GND-both-sides is the priority. Only plane-first on 2-layer boards with
 light signal content.
@@ -2180,6 +2246,17 @@ The Z80 board's hand layout does the latter and needs 212 vias; the flags'
 A board this size (the C64 is 390x180 mm) peaks around 5 GB per `route.py`
 run at the default grid, so run comparison arms one after another on a small
 machine.
+
+**A 2-layer through-hole board WITHOUT the buses** (a light interface or
+analog board) is not this class, and the table above does not cover it.
+One board is on record: GND poured on B.Cu, nearly every pad through-hole,
+the defaults (`--layer-costs 1.0 3.0`, via cost 75) routed every net with 16
+vias and 539 mm of copper, and `--layer-costs 1.0 1.0 --via-cost 600`
+routed every net with 0 vias and 535 mm. The likely reason: every link
+starts and ends on a pad present on both layers, so with B.Cu not priced 3x
+it can run wholly on either layer, and a high via cost keeps it there. One
+board is not a default, so route both as arms and keep
+the better (blocking first, then vias, then copper).
 
 ### Multi-Layer Boards (4+ layers)
 
@@ -2331,27 +2408,62 @@ issue #116). Use the same copper-layer list you passed to `bga_fanout.py`; drop
 Key options:
 - `--diff-pair-gap 0.1` - Gap between P and N traces (mm)
 - `--no-gnd-vias` - Disable automatic GND via placement near signal vias
-- `--diff-pair-intra-match` - Match P/N lengths within each pair
+- `--diff-pair-intra-match` - Match P/N lengths within each pair. Its verdict
+  (`intra_pair_matching[].status`) is read off the shipped copper (#1303), so a
+  `matched` means the board's P/N skew is inside `--length-match-tolerance`.
+  Where the pair has a hard skew budget, declare it as a `.kicad_dru`
+  `(constraint skew (max ..) (within_diff_pairs))` rule: check_drc and
+  board_score grade it, as KiCad does
 - `--swappable-nets "*rx*"` - Allow target swap optimization for memory lanes
 
 ### QFN/QFP Components (Perimeter Pads)
 
-Use `qfn_fanout.py` instead of `bga_fanout.py`:
+Use `qfn_fanout.py` instead of `bga_fanout.py`, once Step 3's benefit check
+says the part gains from a fanout at all (a perimeter-only part is a
+candidate to compare, rule 3):
 
 ```bash
 python3 py_router/qfn_fanout.py board.kicad_pcb \
     --component U1 \
+    --nets "*" "!GND" "!VCC" \
     --output board_qfn.kicad_pcb
 ```
 
-Creates two-segment stubs (straight + 45° fan) for each pad. On a crowded
+Exclude the plane nets exactly as Step 1b does for a BGA (`"*" "!GND" "!VCC"`,
+naming the board's own plane nets): a stub on a poured net is copper the pour
+connects anyway, and it ships as a dangling tail once the pour welds the pad
+(#1332).
+
+**Pass the route step's own `--power-nets ... --power-nets-widths ...` to
+`qfn_fanout.py` too.** route.py keeps the copper a fanout laid, so a power
+pin's stub drawn at `--width` ships at it (#1318: steppenprobe's +1V8 and +3V3
+stubs were 7.6 / 6.9 mm of copper under the 0.3 mm rail). With them, a power
+net's stub on a pad at least as wide as the rail is laid at the rail's width
+wherever it fits and at `--width` where it does not; a rail wider than the pad
+leaves its stubs at `--width`.
+
+Creates two-segment stubs (straight + 45° fan) for each pad. A stub that
+reaches a same-net pad on its way out (a pin's own decoupling cap beside it)
+ends on that pad rather than running past it (#1332); the run prints
+`Same-net pads: N stub(s) end on a same-net pad they reach`. On a crowded
 fine-pitch edge where the surface fan has no room, add `--escape-method underpad`
 (drop a through-via past each pad) and, if a boxed-in leg still drops,
 `--allow-via-in-pad` so the via can sit on its own pad and stagger inward — see
 "Crowded fine-pitch QFN edge" above.
 
+**Clearance (#1328).** Omitted, `--clearance` is the board's Default net-class
+clearance, as on `route.py`; in a chain pass `--clearance-ceiling <floor>` and it
+caps that, never lowering a class the part does not need lowered. A pad whose
+straight escape cannot clear at it is retried at lower clearances (under the
+default `--escalation fab`; `off` drops it instead) and keeps the first that
+clears: the run prints `Clearance escalation (#1328): N stub(s) ...`, the
+`JSON_SUMMARY` lists them in `escalated` and as `clearance` rows (site
+`qfn escape`) in `design_rules`, and the project floor written back is the
+lowest rung actually used. So a short `failed` list is rarely a reason to pass a
+lower `--clearance` by hand; read `escalated` first.
+
 Like `bga_fanout.py`, `qfn_fanout.py` ends with a `JSON_SUMMARY` carrying
-`drc_grazes` (graded at `--clearance`). **Parse it after the fanout:** if
+`drc_grazes` (graded at the floor it writes back). **Parse it after the fanout:** if
 `drc_grazes.segment_segment > 0` the 45° escape stubs of two adjacent tight-pitch
 pads (often a diff pair) are grazing at the wrist — re-run with a thinner
 `--width` toward the fab floor until it's 0 (issue #179; see the `drc_grazes`
@@ -2381,6 +2493,13 @@ field fails outright — the human originals feed such rails with zones on
 every layer plus 0.09–0.2 mm necks. For those rails prefer a plane/region
 (`/recommend-plane-mappings`), or set the rail's width to what the ball
 field admits (e.g. 0.15–0.2) rather than the open-field ideal.
+
+The neck-down zone (`--neckdown-length`, 2.5 mm from each pad) is laid at the
+rail's width capped at the pad's short side wherever that fits, and at
+`--track-width` only where it does not (#1318): a 0.3 mm rail into a 0.3 mm
+LQFP pin keeps 0.3 where the neighbours allow. What still ships narrow is in
+the JSON summary's `power_widths` (and one `power copper shipped under width`
+row per net in `design_rules`).
 
 ### Target Swap Optimization (Memory Routing)
 
@@ -2540,7 +2659,18 @@ and `--turn-cost` (default: 1000) were measured on the corpus and no other
 value held up; `--proximity-heuristic-factor` (default: 0.02) beat 0, 0.01
 and 0.04 on a five-board probe and has had no corpus A/B since. Exception:
 2-layer through-hole bus boards, where Step 8 raises the first two together
-with `--layer-costs` and `--via-cost`.
+with `--layer-costs` and `--via-cost` (Step 8 also has a one-board arm for
+through-hole boards without the buses).
+
+**Via-in-pad is allowed by default (#1025).** `route.py` may put a via in a
+same-net SMD pad (an escape via, a via-in-pad rescue, a plane tap) and then
+prints `FAB NOTE: N via(s) placed in pad(s)`; such a via must be filled and
+capped (IPC-4761 Type VII), which the fab charges for. To keep every via off
+same-net pads and their paste openings, pass `--same-net-pad-clearance <mm>`
+(> 0) to `route.py`, not only to `route_planes.py` (`route_diff.py` takes it
+too). The value is recorded in the `.kicad_pro`, so later steps inherit it;
+`-1` allows via-in-pad again. It is not free: on one board, 0.1 mm took 15
+vias out of pads for one more via and +42 mm of copper (+7.5 %).
 
 Manufacturing constraints (set to match your fab's requirements):
 
@@ -2568,7 +2698,7 @@ decided by signal type in Step 4c, never as a spreading knob.
 
 ## Important Notes
 
-0. **Net-coverage invariant (Step 5b)** - Every routable net must be claimed by a stage. Since #562 the route step takes `"*"` INCLUDING the plane nets, so the only legitimate exclusions are the Step-2b impedance nets; reconcile the exclusion set against that set (symmetric difference empty), check every poured net also appears in the route step's `--power-nets`, and confirm `check_connected.py`'s unrouted list is empty at the end. This is the guard against a net (e.g. a secondary ground like GNDA) being silently dropped by every stage.
+0. **Net-coverage invariant (Step 5b)** - Every routable net must be claimed by a stage. Since #562 the route step takes `"*"` INCLUDING the plane nets, so a route step's exclusions are the Step-2b impedance nets plus, in Step 8's pour-last flow, a net a LATER route step claims (GND, left out of the signal step and claimed by the closing step after the pour). Reconcile them with Step 5b's asserts (every exclusion claimed by Step 2b or a later route step, every Step-2b net excluded), check every poured net also appears in the route step's `--power-nets`, and confirm `check_connected.py`'s unrouted list is empty at the end. This is the guard against a net (e.g. a secondary ground like GNDA) being silently dropped by every stage.
 1. **Always check for GND connections** - If a component has GND pads but GND isn't being fanned out, the fanout's own plane-drop vias (#424) plus the route step's in-run finalize will handle it
 2. **Fanout ALL non-plane nets** - Use `--nets "*" "!GND" "!VCC"` to fan out all nets except those handled by planes. Do NOT use `"/*"` alone as it misses nets with non-hierarchical names like `Net-(U9-Pad1)`. Unconnected nets are automatically filtered out.
 3. **Order matters** - Fanout (with plane-ball drops) comes AFTER the Step 1 bare pour (#424: planes FIRST, so the fill picks up the drop vias while intact and the fragility field steers every later route), then diff pairs, then the all-nets route with the plane nets INCLUDED (#562 — the run ends with the in-run plane finalize, so there is no separate repair step), then optional GND return vias/stitching. Signals route before stitching because stitching vias can relocate around tracks, but a diff pair cannot relocate around a badly placed via
@@ -2678,7 +2808,7 @@ The JSON_SUMMARY line contains structured data including:
 - `failed_single`: List of single-ended nets with NO result at all
 - `open_single`: Nets that KEPT a result whose copper still leaves pads disconnected (non-multipoint only). A run is clean only when `failed_single` AND `open_single` are both empty — a board can ship open copper with `failed_single: []`
 - `terminal_restores`: `{net: outcome}` for rip victims restored at terminal failure — `full` is the only success; `full_open`/`stub` ship broken
-- `stacked_copper`: Same-net duplicate copper KiCad's DRC never flags (disclosure only, not a routing failure)
+- `stacked_copper`: Same-net duplicate copper KiCad's DRC never flags (disclosure only, not a routing failure). It is taken before the plane finalize; the end-of-run dedup (#162, the `Stacked copper (#162, end of run)` line) then removes the exact same-span copies the run ships, the widest kept, so `check_weird` on the output is the reading of what shipped
 - `failed_multipoint`: List of nets with unconnected pads (includes pad coordinates)
 - `blockers`: Per still-failed net, which routed nets wall it off (`blocked_by` with cell counts; #409)
 - `pad_pairs_connected`/`pad_pairs_total` + `pad_pairs_open`: Pad-pair routability tallies (PRR = connected/total) and per-open-net outcome — route-time failures are opens; shorts are DRC's domain (#409 follow-up)
@@ -2693,7 +2823,9 @@ kilobyte: `routed`, `failed`, `failed_single`, `open_single`,
 failure state comes from a re-grade of the board the run wrote, over every net
 the run's passes worked on or disturbed (#1069, the `JSON_REGRADE` line), so a
 net an earlier reconciliation lap or finalize sub-run left broken stays
-counted. The big `JSON_SUMMARY` lines are several kB each and cover one pass
+counted. A pour net the plane finalize's oracle left with open links is graded
+on KiCad's exact fill there, not credited by the router's fill model (#1339;
+`--json-out` names it in `regrade.exact_open`). The big `JSON_SUMMARY` lines are several kB each and cover one pass
 each — they are forensics, not your read. Four things about it that are easy
 to get wrong:
 
@@ -3147,6 +3279,44 @@ hunt for.
    fully-unrouted multi-pad net, the board is NOT done — handle each (route or
    pour it) and re-verify before summarizing. Do not present an unrouted net as
    an accepted shortfall.
+4c. **Grade the silkscreen.** No grader on the DONE path reads silk
+   (`kicad_drc_compare` drops the silk classes by design), so read KiCad's
+   own (it can take minutes on a silk-heavy board, #333):
+   ```bash
+   kicad-cli pcb drc board_final.kicad_pcb --severity-all --format json -o /tmp/silk_drc.json
+   python3 -c "import json,collections;v=json.load(open('/tmp/silk_drc.json'))['violations'];print(dict(collections.Counter(x['type'] for x in v if x['type'].startswith('silk'))) or 'no silk violations')"
+   ```
+   Report each silk class in the summary. The tidy is
+   `python3 -X utf8 py_placer/beautify_labels.py board_final.kicad_pcb board_labels.kicad_pcb`:
+   it moves reference labels clear of pads, holes, the edge and each other,
+   silkscreen only (copper passes through byte for byte, siblings copied).
+   It does not see drawn silk, a part's own outline included, so it can
+   trade one overlap for another. Measured: one routed board went from 4
+   KiCad silk errors to 0, and another board from 54 to 76 (labels moved
+   onto footprint outlines). So grade `board_labels.kicad_pcb` the same
+   way and keep it as the final board only when its silk count is lower. It
+   moves the designer's labels, too: on a placement the user made, offer it
+   rather than run it.
+4d. **Deliver a filled copy (#910), last.** The routed board carries zone
+   OUTLINES with no fill: KiCad shows the planes empty until they are refilled
+   (press B), and plain `kicad-cli pcb drc` without `--refill-zones` reports
+   plane-net opens that are not real (`docs/utilities.md` measures 12 on one
+   in-repo board). `check_connected` and `check_complete` refill on their
+   own, so they never see this. From the verified final board (the labelled
+   copy, when 4c kept it):
+   ```bash
+   python3 -X utf8 py_tools/fill_for_delivery.py board_final.kicad_pcb -o board_delivered.kicad_pcb
+   ```
+   It fills with KiCad's own zone filler, copies the siblings, keeps the net
+   classes and prints `unconnected (no --refill-zones): N -> M`. The filled
+   copy is the deliverable, not a chain step: route nothing further from it,
+   since a fill stored before more copper is laid is stale. Exit 1 means the
+   fill did not run (it needs KiCad's bundled python) or a net class went
+   missing; then say in the summary that the board must be refilled (press B,
+   or `kicad-cli pcb drc --refill-zones`) before it is plotted. Keep
+   `board_delivered.kicad_pcb` beside the final board when cleaning up (item 6).
+   (`route.py --write-fill` fills in place at the end of a route step; use it
+   only on a step nothing will route after.)
 5. Summarize the final state of the board
 6. **Offer to clean up intermediate files**:
    - List the intermediate `.kicad_pcb` files created (e.g., `board_step1.kicad_pcb`, `board_step2.kicad_pcb`, etc.)
@@ -3203,7 +3373,11 @@ next to the board, so the exact tuned choices replay with no LLM:
    including the Step 2c environment block and iteration passes.
    **Begin the file with an explicit `cd <repo>` line** (not just a
    `# cwd=` comment) so a bare `bash <board>_plan.sh` works — relative
-   `py_router/` tool paths fail from any other directory.
+   `py_router/` tool paths fail from any other directory. The replayer and
+   the converter below read that `cd` as the commands' working directory,
+   as `# cwd=` is read (#1337), and an `export` of a `KICAD_*` knob as the
+   env prefix of every later command; other exports (`REDO_*`) are the
+   recorder's, and are not replayed.
    **Verification commands go in as COMMENTS, never executable lines** —
    the file's exit code is read by executors as the chain verdict, and a
    trailing read-only check that exits non-zero (violations found, or a
@@ -3221,9 +3395,12 @@ next to the board, so the exact tuned choices replay with no LLM:
    the same chain through the GUI engine path. KNOWN LIMITATION: the topo
    bus step (`awx/route_bus.py`, Step 1a) has no GUI action, and the
    converter skips it ("kept-but-non-GUI command(s) skipped") -- a plan with
-   a bus step replays from the `.sh` alone. Env-only
+   a bus step replays from the `.sh` alone. A command its own tool would
+   refuse is named as REJECTED, with every command upstream of it that
+   only fed it, and all of them are counted in the "skipped" figure. Env-only
    knobs (the Step 2c plan/attraction stack) do not survive into the JSON —
-   only `--flag` params map to plan params. Until those knobs are promoted
+   only `--flag` params map to plan params, and the converter names each
+   knob it drops. Until those knobs are promoted
    to first-class engine params + dialog controls (the #513 discipline),
    the `.sh` form is the one that reproduces the tuned result exactly; say
    so in the summary when the two forms differ.
@@ -3245,7 +3422,7 @@ SECTION here each rule comes from so you can argue with it at its source.
 **Run `--list` BEFORE you author the plan**, not after it is refused — it
 prints all seventeen in a few lines. The five that bite most often are: the
 chain ends on `route.py`, verification is commented rather than executable,
-no pipes, Step 5b's two net-coverage `assert`s, and one cap pass after the
+no pipes, Step 5b's net-coverage `assert`s, and one cap pass after the
 last fanout.
 
 Exit **0** checked and clean — proceed. **1** the checker itself crashed:

@@ -20,6 +20,15 @@ Creates escape routing for QFN (Quad Flat No-leads) and QFP (Quad Flat Package) 
   (two RP2040s, pin rows 1.7 mm apart) the second chip's USB pair could not escape
   in one order and coupled in the other. The result is now the same in either
   order (`tests/test_qfn_neighbour_escape_room.py`).
+- **A stub ends on a same-net pad it reaches** (#1332) - every clearance test skips
+  same-net pads, so a fan could clip its pin's own decoupling cap and run on past it,
+  leaving a dangling tail route.py keeps as input copper. Each stub is now walked
+  against the exact pad copper and ends at its deepest contact with the first
+  same-net pad it overlaps. If that contact joins through a web below the board's
+  connection-width floor (a corner graze), a short closing segment runs into the
+  pad -- the same connector close_soft_joints adds (#416), decided by the same
+  KiCad-exact erosion -- and only if it clears every foreign object. Such a stub has
+  no tip for the router to launch from, so it is left out of the endpoint check.
 - **Collision validation** - Checks endpoint spacing after generation
 - **Pad-geometry sanity check** - Runs `check_pads.py` on the component first; if its pads
   overlap (a sign the pad rotation/size is modelled wrong) it warns before escaping.
@@ -54,7 +63,12 @@ The `--nets` option supports fnmatch-style wildcards (`*`, `?`) and exclusion pa
 | `!*VCC*` | Exclude nets containing "VCC" |
 | `"*" "!GND" "!VCC"` | All nets except GND and VCC |
 
-**Note:** Nets starting with "unconnected-" (KiCad pins not connected in schematic) are automatically excluded.
+**Note:** Nets starting with "unconnected-" (KiCad pins not connected in schematic) are automatically excluded,
+and so is any net with **a single pad on the whole board** (#1342) -- a spare pin the schematic still names
+(an unused DPHY/HDMI/SD lane on a CM4/CM5 module) has nothing to connect to, so its escape would be copper
+that only blocks routing. This is bga_fanout's #122 rule (`single_pad_net_ids`), applied whatever `--nets`
+says; the run prints `Skipping N single-pad/NC net(s)` and `JSON_SUMMARY` carries `skipped_nc`. Such a net
+counts as neither requested nor failed.
 
 ## Options
 
@@ -64,12 +78,42 @@ The `--nets` option supports fnmatch-style wildcards (`*`, `?`) and exclusion pa
 | `--output`, `-o` | Output PCB file | qfn_fanout_test.kicad_pcb |
 | `--layer`, `-l` | Routing layer for the stubs; any layer but the part's own warns, since the stubs then miss its SMD pads (#96). GUI: the QFN panel's **Escape layer** | the layer the part is mounted on |
 | `--width`, `-w` | Track width (mm) | 0.1 |
+| `--clearance` | Clearance to other-net copper (mm). Omitted, it is the board's **Default net-class** clearance, as on `route.py` (0.1 only when the board declares no Default class); `--clearance-ceiling` caps it. GUI: the QFN panel's **Clearance** box, unchecked = the board's value (#1328) | the board's Default class |
 | `--extension` | Extension past pad edge before bend (mm) | 0.1 |
 | `--nets`, `-n` | Net patterns to include | All nets |
 | `--escape-method` | `stub` (surface 45° fan) or `underpad` (via-drop); with `--nets`, `underpad` also escapes **interior (under-body) pads** (issue #410) | stub |
 | `--via-size` | Underpad escape via outer diameter (mm) | 0.45 |
 | `--via-drill` | Underpad escape via drill diameter (mm) | 0.25 |
 | `--allow-via-in-pad` | Underpad escape: let the via overlap its **own** pad so it can stagger *inward* (via-in-pad) | off |
+
+### Clearance: the board's own, escalating only where a pad needs it (#1328)
+
+An omitted `--clearance` is the board's Default net-class clearance, capped by
+`--clearance-ceiling` -- the reading `route.py` gives its own flags, through one
+resolver (`resolve_qfn_clearance`) that the GUI QFN panel calls too. It used to
+default to 0.1, and since a fanout's writeback clamps every net class to the
+clearance it escaped at, a chain's `--clearance-ceiling 0.15` lowered the
+Default and Power classes 0.15 -> 0.1 and every later step routed the board at
+0.1, while the same part escaped every pad at 0.15.
+
+A surface stub whose straight escape cannot clear at the run clearance used to
+be dropped. When `--escalation` allows a descent (the default, `fab`), it is
+retried down a ladder (`qfn_clearance_ladder`: 0.005 mm steps plus the tier's
+own rungs, to the deepest rung `fab_tiers.escalation_rungs` allows -- the fab
+floor under `fab`, the board's declared minimum under `board`, nothing under
+`off`) and keeps the first clearance it clears at; its 45-degree fan is
+shortened at that same clearance. A `.kicad_dru` rule on the escape layer
+states that layer's clearance, so a ruled layer does not escalate.
+
+Each escalated stub is disclosed the way `route.py` discloses a descent: a
+`clearance` row (site `qfn escape`) in `JSON_SUMMARY.design_rules` and the
+end-of-run `Design rules [...]` line, a fab-tier escalation when the rung is
+below the tier's nominal floor, and `JSON_SUMMARY.escalated` (pad, net, rung).
+The project floor written back is the lowest rung a stub actually cleared at --
+never the fab floor the ladder was allowed to reach -- and a Default class it
+lowers is recorded and announced by the writeback's descent record (#1160), so
+the next step says so. A run in which nothing escalates writes the run
+clearance, as before. `drc_grazes` is graded at that written floor.
 
 ### Under-pad (via-drop) escape — `--escape-method underpad` (issue #164)
 

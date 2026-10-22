@@ -340,7 +340,8 @@ def check_rip_invariants(nets, rip_set, power_nets=(), impedance_nets=()):
 #: from board_score.py's own source and fails when a new one has no home here.
 LENS_COMPONENTS = {
     'connectivity': ('unrouted', 'broken'),
-    'drc': ('drc', 'undersized'),
+    # diff_pairs: the .kicad_dru pair-rule rows #1303 split out of `drc`
+    'drc': ('drc', 'undersized', 'diff_pairs'),
     'spec': ('impedance', 'floorplan', 'length', 'net_widths'),
     'intent': ('floorplan',),
 }
@@ -1986,10 +1987,16 @@ def _is_lap(row, half):
 
 
 def _score_key(score):
-    """(blocking, quality) as a comparable tuple, or None if not gradeable.
+    """(blocking, (joins_needed, *quality)) as a comparable tuple, or None if
+    not gradeable.
 
     Lexicographic, never a weighted sum: a weighted sum lets a router buy off a
-    disconnected net with a lower via count. `blocking == None` is NOT zero --
+    disconnected net with a lower via count. `joins_needed` (board_score, #1340:
+    the joins the open nets still need) ranks ahead of quality, because
+    `blocking` counts an unrouted net as one whatever its size: a lap that
+    strands a 17-pad rail has fewer vias BECAUSE the rail is missing, and read
+    as an improvement on vias alone. A score without it is 0 at `blocking` 0
+    (no open net needs a join) and unmeasured (sorts last) above it. `blocking == None` is NOT zero --
     it means a component that was asked for could not answer -- so it sorts
     worse than any real number rather than reading as a perfect board.
 
@@ -2024,6 +2031,10 @@ def _score_key(score):
                     else float('inf')
                     for v in (q.get('vias'), q.get('copper_mm'),
                               q.get('segments')))
+    joins = score.get('joins_needed')
+    if not (isinstance(joins, int) and not isinstance(joins, bool)
+            and joins >= 0):
+        joins = 0 if b == 0 else float('inf')
     if b is None:
         # NOT `inf`. A row whose score never measured `blocking` used to rank
         # as the worst possible board, and `inf >= inf` then made the plateau
@@ -2032,7 +2043,7 @@ def _score_key(score):
         # entirely (the callers already filter None), so a half is judged on
         # laps that actually measured something.
         return None
-    return (b, quality)
+    return (b, (joins,) + quality)
 
 
 def _declaration(rows, half):
@@ -3020,12 +3031,14 @@ def build_parser():
                         'the work with --radius / --step instead.')
     q.add_argument('--clearance', type=float, default=None,
                    help='pose-legality clearance (default: the board\'s own '
-                        'Default netclass, else 0.25; run-7 S4 -- a fixed '
+                        'Default netclass floored at its Board Setup '
+                        'min_clearance, else 0.25; run-7 S4 -- a fixed '
                         'default tighter than the board floor silently '
                         'vetoes legal poses)')
     q.add_argument('--board-edge-clearance', type=float, default=None,
                    help='pose-legality edge clearance (default: the board\'s '
-                        'own min_copper_edge_clearance, else 0.55)')
+                        'own min_copper_edge_clearance, else the fab edge '
+                        'floor routing writes, 0.2)')
     q.add_argument('--route', action='store_true',
                    help='also run tier 3 (a scoped route) on the top poses')
     q.add_argument('--route-top', type=int, default=2,

@@ -99,9 +99,29 @@ def effective_floors(constraints, copper_layers):
     def floor(constraint_val, fab_val):
         return max(constraint_val or 0.0, fab_val)
 
+    # #1349: the diameter and the drill are floored separately, so a board
+    # whose hole minimum is large and whose via minimum is small got a via
+    # whose drill is wider than the via (One-Air-Max: min_via_diameter 0.3,
+    # min_through_hole_diameter 0.508 -> "0.45/0.508"). The diameter must hold
+    # the drill plus a ring each side: the board's min_via_annular_width (KiCad
+    # grades it), and never less than the ring of the smallest via the active
+    # tier can make (the fab table's 'annular' is the PTH-pad ring, which no
+    # tier's via meets). That changes nothing on a board whose working via
+    # already met both: over the corpus, the 58 of 437 projects it moves are
+    # exactly those whose old suggestion failed their own annular rule.
+    via_drill = floor(constraints.get('min_through_hole_diameter'), fab['via_drill'])
+    via_ring = max(constraints.get('min_via_annular_width') or 0.0,
+                   (fmin['via_diameter'] - fmin['via_drill']) / 2.0)
+    via_dia = floor(constraints.get('min_via_diameter'), fab['via_diameter'])
+    via_held = round(via_drill + 2.0 * via_ring, 4)
+
     return {
-        'working_via_diameter': floor(constraints.get('min_via_diameter'), fab['via_diameter']),
-        'working_via_drill':    floor(constraints.get('min_through_hole_diameter'), fab['via_drill']),
+        'working_via_diameter': max(via_dia, via_held),
+        'working_via_drill':    via_drill,
+        # The ring the working via was sized with, and whether the drill (not
+        # a diameter minimum) set its diameter -- print_design_rules says so.
+        'working_via_ring':     round(via_ring, 4),
+        'working_via_from_drill': via_held > via_dia + 1e-9,
         # Advanced small via for fine-pitch escape only. The fab's smallest reachable
         # via (the rung 'standard' escalates to), not floored by the board's nominal.
         'fine_via_diameter':    fmin['via_diameter'],
@@ -139,9 +159,11 @@ def effective_floors(constraints, copper_layers):
 def read_design_rules(pcb_path):
     """Read net-class design rules so a skill can pass them to the routing CLIs.
 
-    Net classes live in the sibling .kicad_pro (KiCad 8+, JSON under
-    net_settings.classes) or, for KiCad 6/7, in (net_class ...) blocks inside
-    the .kicad_pcb. The router itself does not read these - it defaults to
+    Net classes live in the sibling .kicad_pro (KiCad 6+, JSON under
+    net_settings.classes; membership through
+    design_rules.project_class_membership, KiCad 6's classes[].nets included)
+    or, failing that, in (net_class ...) blocks inside the .kicad_pcb. The
+    router itself does not read these - it defaults to
     routing_defaults.CLEARANCE etc. - so the analysis step should read them
     here and pass --clearance/--track-width/--via-size/--via-drill (and the
     diff-pair gap) explicitly, instead of over-/under-clearancing the board.
@@ -171,32 +193,19 @@ def read_design_rules(pcb_path):
                                  ('clearance', 'track_width', 'via_diameter',
                                   'via_drill', 'diff_pair_gap', 'diff_pair_width')
                                  if k in c}
-            # net -> class assignment (dict in newer files; list of pairs in some).
-            # KiCad 9 values can be a LIST of class names (a net may belong to
-            # several classes); normalize to a single class name (prefer the first
-            # non-Default) so downstream consumers see {net: classname}.
-            na = ns.get('netclass_assignments') or {}
-            if isinstance(na, dict):
-                # KiCad 9 values can be a LIST of class names (a net may belong to
-                # several classes); normalize to a single class name (prefer the
-                # first non-Default) so downstream consumers see {net: classname}.
-                for _net, _cls in na.items():
-                    if isinstance(_cls, list):
-                        _nd = [c for c in _cls if c and c != 'Default']
-                        assignments[_net] = _nd[0] if _nd else (_cls[0] if _cls else 'Default')
-                    elif _cls:
-                        assignments[_net] = _cls
-            # Wildcard assignments / net-name -> class glob patterns (KiCad 8+
-            # net_settings.netclass_patterns): the primary membership mechanism on
-            # many boards (explicit assignments are often empty). Consumers fnmatch
-            # net names against it; explicit assignment wins. Kept as (pattern,
-            # class) pairs, in file order.
-            for pe in ns.get('netclass_patterns') or []:
-                try:
-                    if pe.get('netclass'):
-                        patterns.append((pe.get('pattern', ''), pe['netclass']))
-                except (KeyError, TypeError, AttributeError):
-                    continue
+            # Membership, every form KiCad reads, through the ONE parser
+            # DesignRules.from_project uses too: explicit netclass_assignments,
+            # KiCad 6's classes[].nets (#1304), and the netclass_patterns globs
+            # (the primary mechanism on many boards; consumers fnmatch net
+            # names against them, explicit assignment wins). A net may belong
+            # to several classes (KiCad 9 lists); normalize to a single class
+            # name (prefer the first non-Default) so downstream consumers see
+            # {net: classname}.
+            from design_rules import project_class_membership
+            _members, patterns = project_class_membership(ns)
+            for _net, _cls in _members.items():
+                _nd = [c for c in _cls if c and c != 'Default']
+                assignments[_net] = _nd[0] if _nd else (_cls[0] if _cls else 'Default')
             # DRC-enforced Board Constraints (what humans actually route against).
             rules = ((pro.get('board', {}) or {}).get('design_settings', {}) or {}).get('rules', {}) or {}
             constraints = {k: rules[k] for k in _CONSTRAINT_FIELDS if k in rules}
@@ -507,21 +516,60 @@ def board_floor_declaration(pcb_path, design_rules=None):
             'declares_nothing': not classes and not constraints}
 
 
+#: The source an UNSET edge clearance names (#1301). It is not a "fixed
+#: default": it is the floor every routing step's DRC writeback records.
+UNSET_EDGE_SOURCE = 'fab edge floor (what routing writes)'
+
+
+def unset_board_edge_clearance(pcb_path=None):
+    """``(mm, source)`` for a board whose ``min_copper_edge_clearance`` is
+    unset (0 or absent): the fab copper-to-edge floor
+    (`fix_kicad_drc_settings.fab_edge_floor`, 0.20 on every fab tier), which
+    is exactly the value every routing step's DRC writeback records there
+    (`compute_targets`' ``edge_target = max(routed edge, fab_edge)``, the
+    "fab-edge pin").
+
+    #1301: placement used to read an unset rule as a fixed 0.55, and routing
+    then wrote 0.20 into the same field, so one placed pose was graded at an
+    edge margin of 0.55 before routing and 0.20 after it -- daplink passed
+    placed and failed routed with nothing moved. Reading the floor routing
+    writes makes the placed board and the routed board the same board to
+    every placement grade. ``pcb_path`` may be None (no board file): the
+    floor of a 2-layer board, which is the same 0.20 on every tier."""
+    from fix_kicad_drc_settings import fab_edge_floor
+    return float(fab_edge_floor(pcb_path or None)), UNSET_EDGE_SOURCE
+
+
 def board_floor_knobs(pcb_path, clearance=None, board_edge_clearance=None,
-                      clearance_default=0.25, edge_default=0.55,
+                      clearance_default=0.25, edge_default=None,
                       design_rules=None):
     """Resolve grading/legality knobs BOARD-first (run-7 S1/S4).
 
     An explicit value wins; an unset one resolves from the board's own
-    Default netclass clearance / min_copper_edge_clearance constraint; only
-    a project-less board falls back to the fixed default. Grading a board at
+    Default netclass clearance / min_copper_edge_clearance constraint. An
+    unset clearance falls back to ``clearance_default``. An unset edge
+    clearance resolves to the fab edge floor routing writes back
+    (`unset_board_edge_clearance`, #1301), unless the caller passes its own
+    ``edge_default`` (then labelled ``'fixed default'``). A declared or
+    explicit edge clearance under that floor is raised to it, as routing
+    raises it (`fix_kicad_drc_settings.effective_board_edge_clearance`); its
+    knob keeps the source and adds ``declared`` (the value raised) and
+    ``raised_to``. Grading a board at
     a fixed constant tighter than its own floor manufactures phantom
     violations (S1: check_floorplan oob), and one LOOSER lets real ones
     pass; the same mistake vetoed legal poses in converge (S4).
 
+    An unset clearance resolves the way KiCad GRADES the board: the Default
+    class floored at Board Setup ``min_clearance`` (`board_grading_clearance`,
+    #1338). Every caller is a placement grade or a placer, and a part seated
+    at the class alone on multichannel_mixer (class 0.2, min_clearance 0.3)
+    is one KiCad reports pad clearance errors on, so the placers obey the
+    floor too. A tool that PREDICTS routability reads `board_floor` instead.
+
     Returns ``(clearance, board_edge_clearance, knobs)`` where ``knobs``
     records each value's source (``'cli'`` | ``'board netclass'`` |
-    ``'board constraint'`` | ``'fixed default'``) for JSON disclosure.
+    ``'board minimum clearance'`` | ``'board constraint'`` |
+    ``UNSET_EDGE_SOURCE`` | ``'fixed default'``) for JSON disclosure.
     """
     # A non-positive declared value is UNSET, not a floor of zero -- KiCad
     # writes 0 into these fields for "not configured", and reading it as a real
@@ -529,25 +577,42 @@ def board_floor_knobs(pcb_path, clearance=None, board_edge_clearance=None,
     # below encodes the same rule; this helper predates it and did NOT, so a
     # project declaring `min_copper_edge_clearance: 0.0` silently gave
     # render_placement a 0.0 edge floor (every edge-halo and oob term
-    # vanishing) where it had previously used 0.55.
+    # vanishing). Unset now reads the floor routing writes (#1301).
     knobs = {}
     if clearance is None:
-        v = board_default_netclass_clearance(pcb_path, design_rules)
-        clearance, src = ((v, 'board netclass') if v is not None and v > 0
-                          else (clearance_default, 'fixed default'))
+        clearance, src = board_grading_clearance(
+            pcb_path, None, clearance_default, design_rules)
     else:
         src = 'cli'
     knobs['clearance'] = {'value': clearance, 'source': src}
     if board_edge_clearance is None:
         v = board_constraint(pcb_path, 'min_copper_edge_clearance',
                              design_rules)
-        board_edge_clearance, src = ((v, 'board constraint')
-                                     if v is not None and v > 0
-                                     else (edge_default, 'fixed default'))
+        if v is not None and v > 0:
+            board_edge_clearance, src = v, 'board constraint'
+        elif edge_default is not None:
+            board_edge_clearance, src = float(edge_default), 'fixed default'
+        else:
+            board_edge_clearance, src = unset_board_edge_clearance(pcb_path)
     else:
         src = 'cli'
     knobs['board_edge_clearance'] = {'value': board_edge_clearance,
                                      'source': src}
+    if src in ('board constraint', 'cli'):
+        # Routing pins a declared or requested edge clearance UP to the fab
+        # floor (`effective_board_edge_clearance`) and writes that floor
+        # back, so a value under it is read as the floor here too: sonde
+        # declares 0.01 and its J2 was seated with pads 0.01 mm from the
+        # edge, which every routed copy then graded at 0.20.
+        # Only a real distance: a non-finite or negative request is left for
+        # the caller's own refusal (place_pose exits 2 on `-inf`).
+        floor, _ = unset_board_edge_clearance(pcb_path)
+        if (isinstance(board_edge_clearance, (int, float))
+                and 0.0 <= board_edge_clearance < floor):
+            knobs['board_edge_clearance'].update(
+                value=floor, declared=board_edge_clearance,
+                raised_to=UNSET_EDGE_SOURCE)
+            board_edge_clearance = floor
     return clearance, board_edge_clearance, knobs
 
 
@@ -656,6 +721,40 @@ def board_floor(pcb_path, name, explicit=None, fallback=None,
     return _num(fallback), 'fixed default'
 
 
+def board_grading_clearance(pcb_path, explicit=None, fallback=None,
+                            design_rules=None):
+    """The clearance KiCad GRADES this board's pads at, ``(value, source)``
+    (#1338): the Default net class floored at Board Setup ``min_clearance``
+    -- `fix_kicad_drc_settings.grading_clearance`, the rule check_drc has
+    graded by since #1210.
+
+    `board_floor('clearance')` is the class alone, and stays so: it is what a
+    placement or routing step WORKS at, and the route writeback lowers
+    ``min_clearance`` to what it routed. A tool that grades existing copper
+    against what KiCad will report must read this instead. Measured on
+    multichannel_mixer (class 0.2, min_clearance 0.3): kicad-cli and check_drc
+    report 2 pad pairs at 0.24 / 0.25 mm while check_assembly and place_pose,
+    reading the class, called the board buildable and legal.
+
+    Sources: ``'cli'`` | ``'board netclass'`` | ``'board minimum clearance'``
+    | ``'fixed default'`` | ``'unreadable project'`` -- `board_floor`'s
+    vocabulary plus the one this adds."""
+    if explicit is not None:
+        return float(explicit), 'cli'
+    try:
+        dr = (design_rules if design_rules is not None
+              else read_design_rules(pcb_path))
+        from fix_kicad_drc_settings import grading_clearance
+        value, src = grading_clearance(
+            board_default_netclass_param(pcb_path, 'clearance', dr),
+            board_constraint(pcb_path, 'min_clearance', dr))
+    except Exception:                                          # noqa: BLE001
+        return _num(fallback), 'unreadable project'
+    if value is None:
+        return _num(fallback), 'fixed default'
+    return value, ('board netclass' if src == 'Default net class' else src)
+
+
 def _num(v):
     """Fallbacks are returned in the same type the board paths return."""
     return None if v is None else float(v)
@@ -678,7 +777,8 @@ def resolve_cli_floor(pcb_path, name, explicit, fallback, flag):
     So on a board declaring ``min_copper_edge_clearance: 0.0`` the two halves
     of the place/route loop read one declared floor two ways: the placement
     half (render_placement, check_floorplan, converge -- all via
-    board_floor_knobs) resolved 0.55 ``[fixed default]``, while the routing
+    board_floor_knobs) resolved 0.55 ``[fixed default]`` (since #1301 the
+    fab edge floor routing writes back, 0.20), while the routing
     half took a REAL floor of 0.0 and printed *"using the board
     min_copper_edge_clearance 0.0mm"* -- claiming the board had declared what
     it had in fact left unset. The plane engines were worse than misleading:
@@ -690,7 +790,7 @@ def resolve_cli_floor(pcb_path, name, explicit, fallback, flag):
     deliberate sentinel meaning "no edge rule declared, use the copper-copper
     clearance instead" (route.py:896, obstacle_map.py:797), while the plane
     mains fall back to PLANE_EDGE_CLEARANCE 0.5 and the placement model to
-    0.55. What must agree -- and now does -- is whether the board declared
+    the fab edge floor (`unset_board_edge_clearance`). What must agree -- and now does -- is whether the board declared
     anything at all, and what the tool SAYS about where its number came from.
 
     The source tag is printed in the same ``[board constraint]`` /
@@ -929,6 +1029,13 @@ def print_design_rules(pcb_path):
     # a board minimum ABOVE the JLC figure is exactly the case where the two
     # disagreed: the printed 0.2 went into every command and check_drc graded at
     # the board's 0.25 anyway.
+    if eff.get('working_via_from_drill'):
+        print(f"  - working via {eff['working_via_diameter']}/{eff['working_via_drill']}: "
+              f"the drill {eff['working_via_drill']} is the board's "
+              f"min_through_hole_diameter (or the fab drill), so the diameter is that "
+              f"drill plus a {eff['working_via_ring']} ring each side (the board's "
+              f"min_via_annular_width, at least the ring of the fab tier's smallest "
+              f"via), not the smaller via minimum (#1349).")
     _h2h_con = float((dr['constraints'] or {}).get('min_hole_to_hole') or 0.0)
     if _h2h_con > eff['fab']['hole_to_hole']:
         print(f"  - hole-to-hole {eff['drc_hole_to_hole']} comes from the BOARD's "

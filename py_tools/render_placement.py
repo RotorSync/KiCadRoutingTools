@@ -138,11 +138,13 @@ class PlacementModel:
         # 0.5, not 0.25 and 0.55.
         #
         # An explicit --clearance still wins: board_floor_knobs takes a non-None
-        # value as 'cli' and returns it unchanged.
+        # value as 'cli' and returns it unchanged. An unset edge clearance
+        # reads the fab edge floor routing writes back (#1301), as every
+        # placement grade does.
         clr, edge, self.floor_knobs = board_floor_knobs(
             self.pcb_file, clearance=kw.get('clearance'),
             board_edge_clearance=kw.get('board_edge_clearance'),
-            clearance_default=defaults.CLEARANCE, edge_default=0.55)
+            clearance_default=defaults.CLEARANCE)
         args = dict(clearance=clr, board_edge_clearance=edge,
                     crossing_penalty=10.0, halo_base=0.5, halo_coef=0.25,
                     halo_weight=2.0, edge_halo=2.0, edge_weight=2.0,
@@ -545,7 +547,12 @@ def legality_findings(model) -> Dict[str, object]:
             _g = grade_body_overlap(pcb, _clr,
                                     intent_waivers=getattr(
                                         model, 'intent_waivers', ()),
-                                    pcb_file=getattr(model, 'pcb_file', None))
+                                    pcb_file=getattr(model, 'pcb_file', None),
+                                    # #1298: the courtyard pairs a declared
+                                    # pose accepts, as check_assembly reads
+                                    # them
+                                    courtyard_waivers=getattr(
+                                        model, 'courtyard_waivers', ()))
             # UNWAIVED courtyard pairs only -- the advisory population. It is
             # NOT a superset of the blocking list below (a waiver-voided pair
             # blocks while staying labelled waived), which is why this key is
@@ -1649,6 +1656,25 @@ def describe_pair(before_model, after_model, args):
     return "\n".join(L), J
 
 
+def crop_path_for(args):
+    """`name -> path` for the follow-up renders a report suggests, beside
+    this run's own -o target (#1354). A directory target holds them
+    (`<dir>/worst1.png`); a file target gets stem-suffixed siblings
+    (`x.png` -> `x_worst1.png`, `x_focus/`), the way multi-panel output is
+    named; no -o means the default `<board>_placement.png` target."""
+    out = getattr(args, 'output', None)
+    as_dir = bool(out) and (out.endswith(('/', os.sep)) or os.path.isdir(out)
+                            or not os.path.splitext(out)[1])
+    if not out:
+        out = os.path.splitext(args.board)[0] + '_placement.png'
+
+    def path(name):
+        if as_dir:
+            return os.path.join(out, name)
+        return os.path.splitext(out)[0] + '_' + name
+    return path
+
+
 def describe(model, fnd, moves, args, panel_paths):
     """Say what is IN the picture, then say what to run to see it better.
 
@@ -1735,6 +1761,10 @@ def describe(model, fnd, moves, args, panel_paths):
     if args.ignore_nets:
         same.append("--ignore-nets " + " ".join(args.ignore_nets))
     same_s = (" " + " ".join(same)) if same else ""
+    # The suggested crops land NEXT TO this run's own -o target (#1354): they
+    # were hard-coded under `wk/`, whatever -o said, so a run writing
+    # elsewhere was told to write its crops into a folder it never chose.
+    _cp = crop_path_for(args)
 
     shots = []
     for _sev, kind, refs, note in worst[:args.max_focus]:
@@ -1756,13 +1786,13 @@ def describe(model, fnd, moves, args, panel_paths):
             v = s['view']
             L.append(f"     python3 -X utf8 py_tools/render_placement.py {board}"
                      f" --view {v[0]},{v[1]},{v[2]},{v[3]}{same_s}"
-                     f" --no-ratsnest -o wk/worst{i}.png")
+                     f" --no-ratsnest -o {_cp(f'worst{i}.png')}")
     L.append("")
     L.append("SEE THE WHOLE PICTURE AGAIN, uncluttered")
     L.append(f"  python3 -X utf8 py_tools/render_placement.py {board}{same_s} "
-             f"--no-ratsnest --no-labels -o wk/clean.png")
+             f"--no-ratsnest --no-labels -o {_cp('clean.png')}")
     L.append(f"  python3 -X utf8 py_tools/render_placement.py {board}{same_s} "
-             f"--focus -o wk/focus/    # a panel per legality pocket")
+             f"--focus -o {_cp('focus/')}    # a panel per legality pocket")
     L.append("")
     L.append("DECLUTTER  (add these when the panel is too busy to read)")
     L.append("  --no-ratsnest    drop the airwires -- the biggest source of "
@@ -1989,8 +2019,9 @@ Examples:
                         'the unreadable ratsnest KiCad already shows')
     p.add_argument('--clearance', type=float, default=None,
                    help="pad clearance in mm for the legality/halo metrics. "
-                        "DEFAULT: the board's own Default net-class clearance, "
-                        "else its min_clearance constraint, else "
+                        "DEFAULT: the board's own Default net-class clearance "
+                        "floored at its Board Setup min_clearance (as KiCad "
+                        "grades it), else "
                         f"{defaults.CLEARANCE}. The effective value and its "
                         "source are printed, and land in the JSON as "
                         "instrument.floors -- this flag documented no default "
@@ -2217,6 +2248,7 @@ def main(argv=None):
             from placement.legality import format_waiver_warnings
             _it = load_intent(args.intent)
             model.intent_waivers = _it.waiver_pairs()
+            model.courtyard_waivers = _it.fixed_pose_courtyard_waivers()
             # #946 item 5 / #1017. The intent is a fully GEOMETRIC document --
             # blocks[].zone, keepouts[].rect/circle,
             # edge_connectors[].along_edge_band -- and this reader used it for
