@@ -226,8 +226,6 @@ def get_dialog_settings(dialog):
         # #381 D7: QFN-specific track width / clearance (default 0.1/0.1).
         'fanout_qfn_track_width': dialog.fanout_tab.qfn_options.qfn_track_width.GetValue(),
         'fanout_qfn_clearance': dialog.fanout_tab.qfn_options.qfn_clearance.GetValue(),
-        # #1328: unchecked = the board's Default net-class clearance.
-        'fanout_qfn_clearance_check': dialog.fanout_tab.qfn_options.qfn_clearance_check.GetValue(),
         'fanout_qfn_underpad': dialog.fanout_tab.qfn_options.underpad_escape.GetValue(),
         'fanout_qfn_allow_via_in_pad': dialog.fanout_tab.qfn_options.allow_via_in_pad.GetValue(),
         # By NAME: the choice lists the board's own copper layers.
@@ -756,11 +754,6 @@ def restore_dialog_settings(dialog, settings):
         dialog.fanout_tab.qfn_options.qfn_track_width.SetValue(settings['fanout_qfn_track_width'])
     if 'fanout_qfn_clearance' in settings:
         dialog.fanout_tab.qfn_options.qfn_clearance.SetValue(settings['fanout_qfn_clearance'])
-    # #1328: a legacy dict carries no box -> unchecked, the board's value
-    # (the value it saved was the old fixed default the box now replaces).
-    _qcc = bool(settings.get('fanout_qfn_clearance_check', False))
-    dialog.fanout_tab.qfn_options.qfn_clearance_check.SetValue(_qcc)
-    dialog.fanout_tab.qfn_options.qfn_clearance.Enable(_qcc)
     if 'fanout_qfn_underpad' in settings:
         dialog.fanout_tab.qfn_options.underpad_escape.SetValue(settings['fanout_qfn_underpad'])
     if 'fanout_qfn_allow_via_in_pad' in settings:

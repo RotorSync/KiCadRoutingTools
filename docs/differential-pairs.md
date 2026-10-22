@@ -493,7 +493,6 @@ By default, the router places GND vias adjacent to each differential pair signal
 2. **Ahead or behind** - GND vias can be placed ahead of or behind the signal vias along the route direction. The router tries both and picks the clear option
 3. **Direction stored** - The chosen direction (1=ahead, -1=behind) is stored per layer change
 4. **Python places vias** - After routing, Python uses the direction info to place GND vias connected to the GND net
-5. **The final site is drill-checked** (#1341) - The router checks a site on the grid, but the via lands at the exact (float) offset and may be settled further off the pair's drawn tracks (#1207). That final site is checked against every drill at hole-to-hole: every via (any net, so another pair's GND via too), every pad hole, and the GND vias already placed. A site that fails is not placed, with a console line `GND return via at (x,y) not placed: ...` naming the blocking drill; usually another pair's GND via is already there to carry the return current.
 
 **GND via positions:**
 - Perpendicular offset: `P/N spacing + track_width/2 + clearance + via_size/2`
@@ -581,46 +580,6 @@ from the terminal escapes (`_route_direct_coupled_middle`):
    (boxed by the adjacent `USB_DET` stub, ~0.225 mm away) 1/1 with no hand-placed
    vias — issue #197.
 
-   **The middle must carry the signal (#1303).** A net's own copper is no
-   obstacle to its legs, so a leg that cannot reach the middle's near end
-   directly can reach its FAR end and run back along it. Both terminals then meet at that via
-   and the middle hangs off the signal path as a loop; the post-route cleanup
-   correctly breaks the loop and removes the dangling middle (imx6ulz DQS0 shipped
-   0 mm coupled with 12 mm of skew that way). A leg plan whose legs join a net's
-   terminals without its middle is refused (`_middle_bypassed`), and the next
-   plan, polarity or layer pair is tried (`hybrid F.Cu: rejected -- 4 leg plan(s)
-   joined the terminals without the coupled middle` under `--debug-lines`).
-
-4. **Seam re-ask (#444), never splitting the pair (#1303).** Each net's
-   assembled copper (escape → middle → escape) is re-asked as ONE whole-connection
-   A* against its partner's copper, and the pair of replacements is taken when
-   it scores better: length + 2 per via + 3 per mm of copper farther than
-   1 mm from the partner. A candidate that SPLITS the pair is rejected
-   outright (`#444 seam re-ask rejected: it splits the pair (42% -> 0% of the
-   route alongside its partner)`, `seam_splits_pair`): the share of its route
-   that runs alongside the partner -- KiCad's coupling geometry, parallel
-   facing spans on one layer at any distance, as KiCad counts them when the
-   board sets no maximum gap -- has fallen below half the composed route's.
-   On imx6ulz DQS0 and CLK0 the re-ask used to swap the middle for P and N on
-   different layers (0 mm coupled) on length alone.
-
-   The test is a share, not a length, and not at the routed gap. A re-ask
-   exists to remove the composed route's detours, so a shorter route carries
-   less coupled length by construction (ottercast EPHY_TX: a 44 mm composed
-   leg against a 6 mm re-ask); and a re-ask is one single-ended A* per net,
-   attracted to its partner, so it runs alongside at the routing clearance or
-   wider, a few times the pair gap. How far apart it runs is the score's
-   business (the split term). A gate at 1.5x the gap that refused any loss of
-   coupled length rejected every re-ask on a coupled middle and shipped the
-   composed detours instead: 13 corpus boards lost a net or more
-   (esp32s3_m2_som 1 → 6: SPICLK's F.Cu middle swung across the corridor its
-   GPIOs need, where the re-ask ran straight on B.Cu at a 0.3 mm gap), and
-   fewer pairs ended within 0.1 mm of skew (112 → 96). The chain re-ask of a
-   multipoint leg (`seam_reask_chain_leg`) carries the same gate. It runs on a
-   leg already on the board, so its connectivity check leaves out the copper
-   the candidate would replace: counting it let an EMPTY candidate "replace"
-   daisy_pedal_board /USBCONN-D's leg, and the pair shipped disconnected.
-
 The result is a fully-connected, DRC-clean pair: coupled where it matters (the
 parallel run) and single-ended only on the last millimetre at each terminal,
 where coupling buys nothing and flexibility is everything.
@@ -639,8 +598,7 @@ pair worse.
 
 **How it is reported (#766).** A hybrid-routed pair is genuinely routed — its pads
 connect and its copper is DRC-clean — so it keeps its place in `routed_diff_pairs`
-and in `successful`, as long as the copper it ships still carries its coupled
-middle (#1303, [below](#how-a-pair-is-graded-the-copper-it-ships-1303)). But its **terminal legs are point-to-point single-ended
+and in `successful`. But its **terminal legs are point-to-point single-ended
 copper**, which is not what `outcome: "coupled"` claims ("both members routed
 coupled"), and the terminals are exactly where P/N geometry breaks and intra-pair
 skew is born. The pair report therefore discloses it rather than reclassifying it:
@@ -656,56 +614,6 @@ signal that the pair's terminals want a coupled fanout (see `bga_fanout.py
 Deliberately *not* demoted to `partial`: a partial pair's terminals are peeled to a
 downstream single-ended pass, whereas a hybrid's are already routed, so demoting
 would drop it out of the routed column and imply follow-up work that does not exist.
-
-## How a Pair Is Graded: the Copper It Ships (#1303)
-
-A pair's outcome used to come from its routing RESULT: both members had a
-coupled-route result, so the pair was `coupled`. On imx6ulz that reported DQS0
-`coupled` -- "coupled middle on F.Cu" -- while the copper written put P on In2.Cu
-and N on B.Cu: **0 mm coupled, 4.5 mm of P/N skew** (the #444 seam re-ask had
-swapped the coupled middle for two single-ended routes). Every claim is now read
-off the board the run ships (`pcb_data` after the post-route cleanup, which the
-`KICAD_BOARD_LEDGER=1` audit holds equal to the written file), engine-side, so
-the GUI diff tab gets the same answer:
-
-- **The measure** (`net_queries.diff_pair_coupling` / `diff_pair_skew`, see
-  [the API](api-net-analysis.md)) is KiCad's: coupled length as KiCad 10's
-  diff-pair coupling DRC computes it, in its integer geometry, and P/N skew as
-  its skew DRC does. Both matched kicad-cli 10.0.0 to 0.1 µm.
-- **Coupled** means the pair's copper carries at least one pitch (track width +
-  gap) of coupled run at a gap no wider than 1.5x the gap the pair was routed at
-  (`diff_pair_custody.measure_pair_copper`). The router lays its coupled run AT
-  the gap (a 45° run lands ~12 µm wider after grid snapping); its via approach
-  tracks and a hybrid's single-ended legs sit 3-6x apart and do not count. The
-  floor is one pitch, not a fraction: a hybrid's coupled middle can be 1.4 mm of
-  a 3 mm pair and is still the coupled route, while two legs that only pass each
-  other at a corner leave 2 µm to 0.15 mm.
-- **Every claimed pair carries its record** as `pair_reports[].copper`:
-  `coupled_mm`, `uncoupled_mm`, `length_p_mm` / `length_n_mm`, `layers_p` /
-  `layers_n`, `skew_mm`, the gap window and `coupled`.
-- **A pair routed but not coupled** is outcome `uncoupled`, listed in
-  `JSON_SUMMARY.uncoupled_diff_pairs` (and the GUI's completion dialog), and is
-  **not** counted in `routed_diff_pairs` / `successful`. The end-of-run summary
-  names it with what does ship:
-
-  ```
-  Not coupled:   1 pair(s) routed whose shipped copper is not coupled (#1303; not credited as routed, not protected): /DRAM/DRAM_DQS0 (0.000mm coupled of 21.081mm; P on F.Cu/In2.Cu, N on B.Cu/F.Cu; skew 4.510mm)
-  ```
-
-  A `partial` pair with no coupled copper is flagged `no_coupled_trunk` and
-  moves to `partial_diff_pairs`, as before.
-- **#521 protection follows the copper**: a pair whose copper is not coupled is
-  not recorded in `kicad_routing_tools.protected_nets` -- it is two single-ended
-  routes a later step can redo, so freezing it would only take rip room away.
-- **The intra-pair status** (`--diff-pair-intra-match`) is re-read off the
-  shipped copper too; see [Intra-Pair P/N Length Matching](#intra-pair-pn-length-matching).
-
-Graders see the same numbers: `check_drc.py` grades a board's `.kicad_dru`
-`skew` and `diff_pair_uncoupled` rules (check 17 in
-[utilities](utilities.md#checks-performed)), and `board_score.py`'s `diff_pairs`
-component measures every pair KiCad recognises and counts those rule rows. With
-no such rule the component is UNGRADED, as KiCad grades no pair without one; its
-console line still names the largest skews and any pair with no coupled copper.
 
 ## Debug Visualization
 
@@ -790,37 +698,10 @@ Use `--diff-pair-intra-match` to match P and N track lengths within each differe
 - Different via positions
 
 When enabled:
-1. After routing and inter-pair length matching, the router measures P and N
-   **on the board's copper** (#1303, `net_queries.net_signal_length`): the
-   pad-to-pad copper path of a 2-pad member, the copper of a larger one with
-   every dead-end branch trimmed, plus pad-to-die -- what the post-route cleanup
-   will leave of it. The routing result alone is not that copper: a hybrid
-   escape or seam re-ask returns no stub lengths, and on imx6ulz DQS0 the result
-   read P 12.00 < N 13.08 while the board had P 21.31 > N 16.82. A member whose
-   pads are not joined yet falls back to the result's own sums (segments plus
-   recorded stub lengths), as before
+1. After routing and inter-pair length matching, the router calculates P and N lengths for each pair
 2. If the difference exceeds `--length-match-tolerance` (default 0.1mm), meanders are added to the shorter track
 3. The meanders are placed with clearance checking against the other track of the pair
-4. For polarity-swapped pairs, stub lengths are correctly recalculated using post-swap assignments (P gets P_source + N_target stubs, N gets N_source + P_target stubs) -- in the fallback; the board copper already carries the swap
-5. A multipoint pair's meander lands in the **leg** that held the copper it
-   replaced (`length_matching._splice_into_legs`), as group matching's does: the
-   writer emits the per-leg dicts, so a meander written only to the merged
-   bookkeeping dict shipped beside the leg's original straight run, which
-   shorted the bump out (imx6ulz CLK0; `KICAD_BOARD_LEDGER=1` reported the net
-   diverged)
-6. **The verdict is read off the shipped copper** (#1303). The board the matcher
-   measures (step 1) is the one BEFORE the post-route cleanup, so what ships can
-   still differ by what the cleanup trims or collapses (imx6ulz CLK0: the matcher
-   reached 0.001 mm, the board shipped 0.214 mm).
-   Once the board is final, `length_matching.regrade_intra_pair_reports` sets each
-   `intra_pair_matching` record's `delta_mm` to the shipped skew (KiCad's
-   measure, `net_queries.diff_pair_skew`) and its `status` from it: `matched` /
-   `within-tolerance` inside `--length-match-tolerance`, `unmatched` over it
-   (`reason` keeps the matcher's own, or `copper-skew-over-tolerance` when the
-   matcher believed it matched, or `not-measured` when a member's pads are not
-   joined). `matcher_status` / `matcher_delta_mm` keep what the matcher reported;
-   `delta_before_mm` stays the matcher's estimate. The `Intra-pair (shipped
-   copper)` console line prints the regraded verdict
+4. For polarity-swapped pairs, stub lengths are correctly recalculated using post-swap assignments (P gets P_source + N_target stubs, N gets N_source + P_target stubs)
 
 ```bash
 # Enable intra-pair matching

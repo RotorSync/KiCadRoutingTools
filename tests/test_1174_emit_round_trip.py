@@ -723,12 +723,9 @@ class TheReseatPutsThePadsBackOnTheBoard(unittest.TestCase):
                                'overhang_mm': {'min': 1.5, 'max': 2.0}}]},
                           fh)
             out = os.path.join(td, 's.kicad_pcb')
-            # 0.55: the edge floor this fixture was measured at -- it
-            # declares none, which #1301 resolves to the 0.2 fab floor.
             r = check([PY, '-X', 'utf8',
                        os.path.join(ROOT, 'py_placer', 'place_seed.py'),
-                       path, out, '--intent', ip, '--force',
-                       '--board-edge-clearance', '0.55'],
+                       path, out, '--intent', ip, '--force'],
                       **({'accept': True} if code == 0
                          else {'refuse': refuse, 'code': code}))
             evidence(out, 'written seed')
@@ -767,16 +764,12 @@ class TheReseatPutsThePadsBackOnTheBoard(unittest.TestCase):
         # #1240's line, follow-up verifier: an input angle the writer rounds
         # (180.1234567 is written 180.123) read as a polish move when the
         # seeded pose was the unrounded float.
-        # Since #1240 the re-seat seats it on its edge inside the zone. Since
-        # #1301 the grade reads this courtyard-only band at ZERO margin while
-        # place_seed still seats it at the gate's, so the 1.5 minimum now
-        # stands as the seed's one grade error (exit 4); the rounding is what
-        # this test is about.
-        r, summary = self._seed(
+        # Since #1240 the re-seat seats it on its edge inside the zone, and
+        # the seed passes.
+        r, _summary = self._seed(
             _box('J1', 20, 20, 2, 2).replace('(at 20 20)\n',
                                               '(at 20 20 180.1234567)\n', 1),
-            zone=self._LATERAL, code=4)
-        self.assertEqual(summary['grade_error_rules'], {'edge_connector': 1})
+            zone=self._LATERAL, code=0)
         self.assertIn('the seed placed J1 outside a declared '
                       'zone_containment and the polish did not move it',
                       r.stdout)

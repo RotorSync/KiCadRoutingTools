@@ -76,7 +76,7 @@ The DRC checker validates:
 3. **Via-to-track clearance** - Vias maintain clearance from tracks on other nets. A via KiCad types blind, buried or micro is graded only on the copper layers between its end layers, here, in check 5 and inside a filled copper graphic (#1268); a via with no type word is a through via whatever its `(layers ...)` pair, as KiCad loads it
 4. **Via-to-via clearance** - Vias maintain clearance from each other
 5. **Pad-to-via clearance** - Vias maintain clearance from pads on other nets (an SMD pad off a blind/micro via's span is not graded against it)
-6. **Pad-to-pad clearance** - Pads of different nets on a shared copper layer maintain clearance (catches overlaps/shorts, e.g. a placement step nudging a part onto a foreign pad). Two pads of ONE footprint that TOUCH on different nets are a `pad-pad` violation too (#1306, `check_drc.footprint_own_pad_census`, which check_assembly and place_pose read): KiCad reports them as `shorting_items`, or as `clearance` at actual 0 against a no-net pad. Exempt as KiCad exempts them: one net, one pad number (unless it carries two different real nets), one `net_tie_pad_groups` group; two no-net pads are not graded. With `--baseline BOARD`, a contact the baseline's same footprint already had is accepted `inherited-own-pad-contact`. Two of a footprint's pads closer than clearance without touching are library pad geometry no step changes; KiCad reports each as `clearance`, and check_drc counts them on a console line without grading them.
+6. **Pad-to-pad clearance** - Pads of different nets on a shared copper layer maintain clearance (catches overlaps/shorts, e.g. a placement step nudging a part onto a foreign pad). Pads of the *same* footprint are skipped — a component's own fine-pitch pin gaps are fixed library geometry, not a pipeline-introduced defect.
 7. **Copper-to-hole clearance** - Tracks maintain clearance from NPTH (no-copper) drill holes of other nets — a real fab short the via-drill hole check misses (e.g. a track across a mounting hole)
 8. **Hole-to-hole clearance** - Drill holes (via drills and through-hole pad drills) maintain edge-to-edge clearance, even on the same net (manufacturing constraint)
 9. **Board edge clearance** - Tracks and vias maintain clearance from the real `Edge.Cuts` outline (outer ring **plus interior cutouts/slots**), so copper routed into a cutout — which sits inside the bounding box — is caught. Falls back to the bounding box when the parser finds no usable outline. With `--check-pad-edge`, pads are checked too.
@@ -87,12 +87,10 @@ The DRC checker validates:
 13. **Footprint graphic copper past the outline** (`graphic-off-board`, #962) - Copper a footprint draws (a SOT-89 tab, an antenna) reaching past the board outline, measured with the stroke as drawn, circles on their true curve, and inside a FILLED shape. One row per shape. It runs even when the edge check is off (severity `ignore`), and regardless of `--nets` (graphic copper is net 0). Waived only for board-level art and for a footprint that owns the board outline; a lock is not a waiver. Copper the parser does not model (pad-less logos, bezier curves, copper text) is printed as not measured.
 14. **Graphic copper grazing the edge** - Inside the outline but within the edge clearance, footprint graphic copper is accepted as `immutable-graphic` (library art no routing pass can fix). With `--baseline BOARD`, a graze on a part whose pose differs from the baseline is a `graphic-board-edge` violation (`origin: placement`); an unmoved one is accepted `inherited`. Without it, grazes are accepted `unverified` and a console line says so.
 15. **Via in a solder-paste opening** (`via-in-paste`, #962) - A via whose barrel overlaps a paste opening of its own net and is not filled AND capped (IPC-4761 Type VII; the via's own spec, then the board setup, then KiCad's factory value, token by token). Paste wicks into such a barrel, and KiCad has no such check. A filled+capped via is accepted `protected-via-in-paste`; with `--baseline BOARD`, a via the baseline already had inside an opening, unprotected, is accepted `inherited-via-in-paste`; on a file older than KiCad 10 (version < 20250000), which cannot carry per-via capping/filling at all, every other such via is accepted `undeclarable-via-in-paste` (the requirement belongs on the fab drawing). A buried via, or a blind via that does not reach the paste side, is not a hit. A console line and the `--json` `via_in_paste` block count every class.
-16. **`.kicad_dru` length windows** (`length-out-of-range`, #1313) - Every `(constraint length (min ..) (max ..))` rule in the sibling `.kicad_dru`, read by `kicad_dru.read_board_length_rules`. The rule binding a net is KiCad's (the last matching rule in file order), and the net is measured the way KiCad's length DRC measures it (`net_queries.net_match_length`, mode `total`: track and via-barrel copper plus every pad's pad-to-die length); outside the window it is a violation, KiCad's `length_out_of_range`. Honoured conditions: none (every net), or `||`-joined `A.NetClass == 'X'`, `A.NetName == 'X'` and `A.hasNetclass('X')` terms (KiCad's case-insensitive `*`/`?` wildcards; class by membership). A console line counts the nets graded and out of range, names the nets **not measured** (pads not joined by track copper -- not routed yet, which connectivity already counts), and names every rule whose condition is not modelled with the nets it may bind, as **NOT GRADED** (KiCad still grades them). Each via is charged over the layers it joins, as KiCad charges it (`net_queries.kicad_via_length`); on routed_output with a test `.kicad_dru` this matched kicad-cli 10.0.0's `length_out_of_range` actuals to 0.1 µm on every routed net. The one deliberate difference: KiCad also grades a net that is not routed yet, by whatever copper it has, where this check reports it not measured.
-17. **`.kicad_dru` diff-pair rules** (`skew-out-of-range`, `diff-pair-uncoupled`, #1303) - Every `(constraint skew ..)` and `(constraint diff_pair_uncoupled (max ..))` rule, read through the same channel as check 16 (`read_board_length_rules(kinds=...)`; `A.inDiffPair('X')` is honoured too, with KiCad's case-sensitive match on the pair's base name). **Skew**: the nets a rule binds form one group, and each net is graded by how much shorter it is than the group's longest (`net_match_length`, mode `total`); with `(within_diff_pairs)` each pair (KiCad's `+`/`-`, `P`/`N` suffix pairing) is its own group. **Uncoupled**: for each pair, `max(P, N track length) - coupled length`, where the coupled length is KiCad's (`net_queries.diff_pair_coupling`: parallel facing spans on one layer with nothing between them, under the pair's binding `diff_pair_gap` window). These are KiCad's `skew_out_of_range` and `diff_pair_uncoupled_length_too_long`; on a 4-layer imx6ulz route and a fixture of ten cases (straight, diagonal, offset, split layers, wide gap, a track or a via between P and N) the actuals matched kicad-cli 10.0.0 to 0.1 µm. Unjoined members, unmodelled conditions and time-domain (`ps`) bounds are reported as in check 16. `board_score` counts these rows in its `diff_pairs` component, not in `drc`.
 
 Checks 11–12 are on by default; pass `--no-size-checks` to skip them, or override the floors with `--min-track-width` / `--min-via-diameter` / `--min-via-drill`. The floor is derived from the board's copper-layer count unless overridden.
 
-`--baseline BOARD` is the board this one was derived from (the unrouted input, or the placement run's starting board). It is a checker option, not a routing parameter; pass it whenever you have that board, or pre-existing vias in paste openings and a footprint's own touching pads read as violations against the run.
+`--baseline BOARD` is the board this one was derived from (the unrouted input, or the placement run's starting board). It is a checker option, not a routing parameter; pass it whenever you have that board, or pre-existing vias in paste openings read as violations against the run.
 
 ### Clearance Margin
 
@@ -176,16 +174,6 @@ python py_placer/place_pose.py BOARD OUT replicate --from CH1 --to CH2 --to CH3 
 python py_placer/place_pose.py BOARD OUT --intent intent.json replicate   # the intent's replicate[]
 ```
 
-`rotate REF DEG` sets an ABSOLUTE angle and `--relative` adds DEG; both turn
-about the footprint ORIGIN, which is pad 1 on a through-hole axial, so a half
-turn there swings the body by the pitch. To swap a two-pad part's pads in
-place, `set` it at the pose a half turn about the midpoint of its pads gives
-(origin `2*M - origin`, rotation + 180). An op that leaves its part where it
-was says why (`ops[].unmoved_why`: "already at 180 degrees: `rotate` sets an
-ABSOLUTE angle ..."), and the writer counts only changed poses ("Modified 0
-footprint positions (1 placement(s) already at that pose, unchanged)",
-#1322).
-
 Several verbs in one call describe ONE arrangement: every op is resolved
 against the INPUT board and written in a single pass, so no op sees another's
 effect, and the arrangement is graded at the exact points given -- so a snap
@@ -219,12 +207,7 @@ part's footprint graphic copper** (#1266: a drawn SOT-89 tab, an antenna,
 its filled interior included; `graphic_pad_conflicts` short of clearance on
 a net the copper is not, `graphic_pad_stack_count` touching on any net but a
 net tie's own, `graphic_pad_shortfall`, and their `_pairs`, measured by
-`check_drc.footprint_graphic_pad_census`) — plus **one part's own pads
-touching on two real nets** (#1306: `own_pad_short_count` and
-`own_pad_short_pairs`, `["U1.1", "U1.2"]`, by
-`check_drc.footprint_own_pad_census`; every other channel is between two
-parts, so a footprint whose pads the writer left at their old angle read
-clean). The pad-conflict grade
+`check_drc.footprint_graphic_pad_census`). The pad-conflict grade
 skips same-net pads, so esp_prog's C4 put on Y1's same-net pad (0.0412 mm²)
 used to exit 0 here and read NOT BUILDABLE in check_assembly — and **never for
 damage the board already had**:
@@ -346,36 +329,13 @@ arrangement. See `py_placer/placement/README.md`.
 Knobs come from the board (`list_nets.board_floor_knobs`) unless given — a
 CLI-supplied `--clearance` loosens the verdict on a tool whose job is to
 refuse, so it is disclosed on stderr — and the siblings are carried (#441).
-The clearance is the one KiCad grades the board at (#1338,
-`list_nets.board_grading_clearance`): the Default class floored at Board
-Setup `min_clearance`, as check_drc reads it since #1210, source `board
-minimum clearance` when the floor binds. check_assembly, check_floorplan,
-render_placement, converge and the placers resolve the same value, so a
-pose the placer seats is graded at the clearance it was seated at.
-The edge clearance is the board's `min_copper_edge_clearance`; when that is
-unset (0 or absent) it is the fab edge floor every routing step writes back
-there (0.20 mm, `fix_kicad_drc_settings.fab_edge_floor`, source `fab edge
-floor (what routing writes)`, #1301), no longer a fixed 0.55 mm. The placed
-board and the routed board are therefore graded at the same edge margin. A
-declared value, or an explicit `--board-edge-clearance`, under that floor is
-raised to it, as routing raises it
-(`fix_kicad_drc_settings.effective_board_edge_clearance`): sonde declares
-0.01, and every routed copy is graded at 0.20. Its knob keeps its source and
-adds `declared` and `raised_to`. A value at or above the floor is read as
-given.
 Exit 0 written; 2 the request does not name a thing on this board (a typo you
 rewrite); 3 the board carries copper (`--allow-routed` to override); 4 well
 formed, and the board said no (a measurement you act on), nothing written —
 note that 4 departs from `place_seed`, where it means "written, but the grade
 found errors". Every exit the tool itself decides prints one `JSON_SUMMARY:`
 line; argparse's own usage errors exit 2 from inside argparse, before there is
-a board to summarise. That line caps each per-pad and per-pair list (the
-pad-edge findings and unmeasured rows, pad stacks, graphic-copper rows,
-`pad_clearance_required`, ...) at 20 entries, with `<list>_count` and
-`<list>_truncated` beside a capped one, as board_score does (#1352: a 97-part
-pile printed a 291 KB line); the counts and magnitudes the verdict reads are
-never cut. `--json PATH` writes the whole summary, and the text report lists 5
-pad-edge findings and says how many more. There is no `--allow-unplaced`: this tool has no
+a board to summarise. There is no `--allow-unplaced`: this tool has no
 unplaced gate, because arranging a pile one decision at a time is what it is
 for.
 
@@ -943,18 +903,10 @@ python py_router/list_nets.py board.kicad_pcb --design-rules
 
 It reads two tiers of rules and combines them with the JLCPCB fab floor:
 
-- **Net-class values** from the sibling `.kicad_pro` (KiCad 6+,
-  `net_settings.classes`) or, failing that, `(net_class …)` blocks in the board
-  file (the pre-KiCad-6 form): `clearance`,
+- **Net-class values** from the sibling `.kicad_pro` (KiCad 8+,
+  `net_settings.classes`) or `(net_class …)` blocks (KiCad 6/7): `clearance`,
   `track_width`, `via_diameter`, `via_drill`, `diff_pair_gap`, `diff_pair_width`.
   These are KiCad *drawing defaults*; only `clearance` is a DRC minimum.
-  Membership is read in every form KiCad reads: explicit
-  `netclass_assignments`, `netclass_patterns` globs, and a KiCad 6 project's
-  `classes[].nets` lists, which count while the project's `net_settings` schema
-  is 0-2 (KiCad migrates them on load; from schema 3 it no longer reads the
-  key, #1304). `design_rules.project_class_membership` is the one parser, so
-  the router, the graders and the GUI's design-rule table agree on who is in
-  a class.
 - **Board Constraints** from `board.design_settings.rules`: `min_clearance`,
   `min_track_width`, `min_via_diameter`, `min_hole_to_hole`,
   `min_through_hole_diameter`. **These are what DRC actually enforces** for the
@@ -974,14 +926,7 @@ is the value to route *and* grade at (#603 — printing the bare fab 0.2 while
 toolchain would not honour). Where an explicit `--hole-to-hole-clearance` /
 `--board-edge-clearance` is below such a minimum, `check_drc` now says it is
 being clamped (on stderr, so it survives `--quiet`) instead of substituting
-silently. The **working via** is the board's `min_via_diameter` /
-`min_through_hole_diameter` (or the fab via, where larger). Its diameter is
-always at least the drill plus a ring each side: the board's
-`min_via_annular_width`, never less than the ring of the active tier's
-smallest via. A board whose hole minimum is large and whose via minimum is
-small used to be suggested a drill wider than its via (#1349, One-Air-Max:
-`0.45/0.508`, now `0.608/0.508`), and a line says when the drill set the
-diameter. The floor spells out
+silently. The floor spells out
 two distinct rules the router honours: **hole-to-hole** (drill-to-drill) is
 net-INDEPENDENT and applies to via/via, via/pad-drill and pad-drill/pad-drill on
 *all* nets including same-net; **copper clearance** applies to via/pad and
@@ -1151,13 +1096,6 @@ end-jog is validated against the full obstacle map (foreign pads + tracks +
 vias): a jog that would extend into a foreign obstacle is dropped, leaving an
 on-grid stub end the router can launch from (issue #149).
 
-A pad or footprint clearance override above `--clearance` is honoured. The
-underpad and dog-bone escapes keep their tracks and vias that far from the
-part's own balls and from immovable foreign pads, as `qfn_fanout` and the
-router's obstacle map do. imx6ulz's U1 declares 0.12 over a 0.1 run, and its
-dog-bone escapes used to slide to 0.115 from neighbouring balls (#1317). An
-override below `--clearance` leaves `--clearance` in force here.
-
 ### Example
 
 ```bash
@@ -1198,12 +1136,8 @@ Options:
   --layer, -l         Routing layer (default: the layer the component is mounted on)
   --width, -w         Track width in mm
   --extension         Extension past pad edge before bend (mm)
-  --clearance         Min clearance to other-net copper in mm (default: the
-                      board's Default net-class clearance, else 0.1, capped by
-                      --clearance-ceiling). A fan that would graze is
-                      shortened; a straight escape that cannot clear is retried
-                      at lower clearances when --escalation allows, and
-                      dropped only when none clears (#1328)
+  --clearance         Min clearance to other-net pads in mm; stubs that would
+                      graze a foreign pad are shortened or dropped
   --nets, -n          Net patterns to include
   --grid-step         Routing grid step in mm (default: 0.1). Fanned stub ends
                       are snapped to this grid so the router gets on-grid
@@ -1227,15 +1161,6 @@ Options:
                       is clamped to the pad edge (#202) and needs IPC-4761 Type
                       VII; JSON_SUMMARY reports via_in_pad / via_in_pad_clamped /
                       via_in_pad_offcentre / max_stub_mm.
-  --power-nets / --power-nets-widths  route.py's power nets and widths (pass
-                      the route step's own). A surface stub of such a net, on a
-                      pad at least that wide, is laid leg by leg at the net's
-                      width wherever that clears everything the stub test
-                      checks and every other net's stub, and at --width where it
-                      does not (#1318: route.py keeps fanout copper as it is).
-                      A pad narrower than the rail keeps --width: that stub ships
-                      under width either way. GUI: the route tab's Power Nets /
-                      Power Widths fields reach the QFN fanout.
   --fab-tier          JLC fab capability floor: standard (default) or advanced
   --fab-overrides FILE  Fab-floor override file overlaying the selected --fab-tier
 ```
@@ -1701,18 +1626,6 @@ complete one when the input has none). Pass `--no-fix-drc-settings` to skip it
 #856; `--keep-thermal` is accepted as a deprecated no-op). Every routing step
 that writes the project prints one `PROJECT_WRITES_JSON: {...}` line listing
 what it changed, so a harness can see it without grepping prose.
-
-A step writes only the floors of copper it drew. A fanout writes its via
-floors only when it placed a via and nothing when it drew nothing (#1195,
-`fanout_fix_kwargs`). A pour (`route_planes.py`, the Planes tab) writes its
-via floors and hole-to-hole only when it placed a via, its track floor only
-when it laid a track, and its copper-to-hole floor only when it drew either
-(#1319, `plane_fix_kwargs`). A bare pour writes the copper clearance alone,
-because a KiCad refill regrows the pour at max(zone clearance, net class). The
-`FAB FLOOR RELAXED` disclosure compares against the floors the board declared
-before the chain began (`kicad_routing_tools.fab_floor_origin`). A floor that
-origin does not carry was never declared, so nothing is reported as its
-"ORIGINAL".
 
 When routing used `--clearance-ceiling` (#530; formerly the implicit meaning of
 `--clearance`, #439), the writeback also **clamps** each NON-Default net class'

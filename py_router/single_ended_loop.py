@@ -1722,18 +1722,13 @@ def route_single_ended_nets(
                         _c652 = condense_hint(_h652)
                         if _c652:
                             print(f"  {_c652}")
-                        if (_v652 or {}).get('verdict') == 'fanout_dropped':
-                            record_net_event(state, net_id, "fanout_dropped",
-                                             _v652)
+                        record_net_event(state, net_id, "fanout_dropped",
+                                         _v652)
                 except Exception:
                     pass
-                # A forced oracle link (#572) failed between its OWN
-                # endpoints: attribute there (#1324).
-                _link301 = (result or {}).get('failed_link')
                 hint301, blockers301 = preexisting_blocker_hint(
                     _cells301, config, pcb_data, net_id,
-                    routed_net_ids=state.routed_net_ids, return_names=True,
-                    anchors=list(_link301) if _link301 else None)
+                    routed_net_ids=state.routed_net_ids, return_names=True)
                 if hint301:
                     _c301 = condense_hint(hint301)
                     if _c301:

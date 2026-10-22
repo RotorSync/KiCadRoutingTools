@@ -197,43 +197,6 @@ EDGE_BAND_SANITY_MM = 5.0
 #: build refuses the key by name.
 READER_VERSION = 11
 
-#: #1357. A row's FREE TEXT -- the author's reason for it, which no rule
-#: grades -- has ONE meaning and three spellings. `why` is canonical;
-#: `note` and `reason` are aliases, accepted on EVERY row type below. The
-#: spelling used to depend on the row (fixed_poses and assembly took `why`;
-#: proximity, blocks, edge_connectors, keepouts and keep_away `note`;
-#: arrays and replicate both; overlap_waivers `reason`), and the #710 gate
-#: refused the others, so `why` on a proximity row cost a run its intent.
-#: Readers take the text through `free_text`, never one key. The emitter
-#: keeps writing `note` for its own remarks, which is an alias, not a
-#: second slot. No READER_VERSION bump: free text grades nothing.
-FREE_TEXT_KEY = 'why'
-FREE_TEXT_ALIASES = ('note', 'reason')
-_FREE_TEXT_KEYS = frozenset((FREE_TEXT_KEY,) + FREE_TEXT_ALIASES)
-
-
-def free_text(row) -> str:
-    """A row's free text, whichever spelling carries it (#1357): the values
-    of `why`, `note` and `reason`, in that order, joined with '; ' when a
-    row carries more than one (an emitted array row may carry a `why` and a
-    `note`). '' when there is none."""
-    if not isinstance(row, dict):
-        return ''
-    parts = []
-    for k in (FREE_TEXT_KEY,) + FREE_TEXT_ALIASES:
-        v = row.get(k)
-        if v is not None and str(v).strip() and str(v) not in parts:
-            parts.append(str(v))
-    return '; '.join(parts)
-
-
-def _free_text_strings(row, where: str) -> None:
-    """Every free-text spelling a row carries is a string (#1357)."""
-    for k in (FREE_TEXT_KEY,) + FREE_TEXT_ALIASES:
-        if row.get(k) is not None and not isinstance(row[k], str):
-            raise IntentError(f"{where}.{k}: expected a string")
-
-
 _TOP_LEVEL_KEYS = {
     'schema', 'kind', 'board', 'units', 'envelope', 'defaults', 'blocks',
     'keepouts', 'edge_connectors', 'decaps', 'must_lock', 'legality_budget',
@@ -251,9 +214,7 @@ _TOP_LEVEL_KEYS = {
 #: safe direction.
 _DISPOSITION_KEYS = {'rules', 'withheld', 'refs', 'contradictions'}
 _BLOCK_KEYS = {'name', 'group', 'refs', 'zone', 'side', 'exclusive',
-               'tolerance_mm', 'context',
-               # #1357: the free text, under any of its three spellings.
-               *_FREE_TEXT_KEYS,
+               'tolerance_mm', 'note', 'context',
                # #893. `rotation` is a DECISION (honoured exactly, and the
                # seeder refuses rather than silently turning the part);
                # `rotation_candidates` is a SET a search may choose from.
@@ -269,14 +230,14 @@ _BLOCK_KEYS = {'name', 'group', 'refs', 'zone', 'side', 'exclusive',
 #: `order: "pin"` follows); `"unknown"` for either enum is first-class and
 #: distinct from an absent key.
 _ARRAY_KEYS = {'name', 'members', 'serves', 'order', 'rotation', 'pitch_mm',
-               'axis', 'allow_mixed', 'source', 'context'} | _FREE_TEXT_KEYS
+               'axis', 'allow_mixed', 'why', 'note', 'source', 'context'}
 #: #1054. An exact pose a part is to be seated at. `basis` says whose fact it
 #: is: `declared` (the design brief) or `mechanical` (mechanical.json).
 #: `rot`/`side` may be `"unknown"`; absent means nobody said.
 #: `accept_courtyard_overlap` (#1060): the refs whose COURTYARD this pose may
 #: overlap -- a named waiver, carrying its `why`, of courtyard overlap only.
-_FIXED_POSE_KEYS = {'ref', 'x', 'y', 'rot', 'side', 'basis', 'context',
-                    'accept_courtyard_overlap'} | _FREE_TEXT_KEYS
+_FIXED_POSE_KEYS = {'ref', 'x', 'y', 'rot', 'side', 'basis', 'why',
+                    'context', 'accept_courtyard_overlap'}
 _FIXED_POSE_BASES = ('declared', 'mechanical')
 #: #837. The board-level assembly policy: which faces the fab will populate.
 #: `blocks[].side` is a claim about ONE subsystem; this is a claim about the
@@ -289,7 +250,7 @@ _FIXED_POSE_BASES = ('declared', 'mechanical')
 #: census reports against JLCPCB's 2.5 mm, labelled `derived_default`, and
 #: never gates. Spelled `body_edge_mm`, not "...band", so it cannot be read as
 #: `edge_connectors[].along_edge_band`, which is a position ALONG an edge.
-_ASSEMBLY_KEYS = {'sides', 'context', 'body_edge_mm'} | _FREE_TEXT_KEYS
+_ASSEMBLY_KEYS = {'sides', 'why', 'context', 'body_edge_mm'}
 #: Named faces, not "single". `"sides": "single"` is under-specified, and the
 #: corpus says so: ulx3s is BACK-dominant (163 of its 226 pad-bearing parts),
 #: so a rule reading "single implies F.Cu" would flag most of a shipping
@@ -316,8 +277,8 @@ _ASSEMBLY_SIDES = ('F', 'B', 'both')
 # pinned against them by tests/test_549_floorplan_grade.py -- so a new emitted
 # key fails there, rather than as an artifact that stops loading months later.
 _ENVELOPE_KEYS = {'rect', 'tolerance_mm'}
-_KEEPOUT_KEYS = {'name', 'rect', 'circle', 'sides', 'allow',
-                 'context'} | _FREE_TEXT_KEYS
+_KEEPOUT_KEYS = {'name', 'rect', 'circle', 'sides', 'allow', 'note',
+                 'context'}
 #: `source`, `suspect`, `suspect_reason`, `overhang_capped` and
 #: `observed_overhang_mm` are emitter-written and read by nothing today; they
 #: are accepted because `emit_intent` writes them and the round trip must
@@ -326,10 +287,9 @@ _KEEPOUT_KEYS = {'name', 'rect', 'circle', 'sides', 'allow',
 #: edge claim. Absent by default and NEVER written by `emit_intent`, so every
 #: intent that existed before them grades identically.
 _EDGE_CONNECTOR_KEYS = {'ref', 'edge', 'overhang_mm', 'max_setback_mm',
-                        'class', 'source', 'suspect', 'suspect_reason',
+                        'class', 'source', 'note', 'suspect', 'suspect_reason',
                         'overhang_capped', 'observed_overhang_mm', 'context',
-                        'center_on_edge', 'along_edge_band',
-                        'side'} | _FREE_TEXT_KEYS
+                        'center_on_edge', 'along_edge_band', 'side'}
 #: #959 (#1000): mount modes where a connector stands OFF a face, so its mating
 #: face points away from the board and reaching the edge is not what makes it
 #: usable. The edge-receptacle seat does not apply to one: measured on the
@@ -354,11 +314,11 @@ _DECAP_KEYS = {'max_distance_mm', 'exempt', 'search_radius_mm',
 #: sugar that `compile_brief` expands, so the intent carries one row per claim
 #: and `Violation.ref` always has a ref to name.
 #:
-#: The free text is `why` (or its alias `note` / `reason`, #1357). The
-#: brief's own `requirement` and `why` still compile into `context`, as for
-#: `interfaces[]`; an intent author writes the reason on the row.
-_PROXIMITY_KEYS = {'ref', 'near', 'max_mm', 'basis', 'pads', 'source',
-                   'context'} | _FREE_TEXT_KEYS
+#: No `why` / `requirement`: prose lives in `context`, which is this schema's
+#: own rule, and the brief compiler moves them there exactly as it does for
+#: `interfaces[]`.
+_PROXIMITY_KEYS = {'ref', 'near', 'max_mm', 'basis', 'pads', 'note', 'source',
+                   'context'}
 #: Which geometry the gap is measured between.
 #:
 #: `pad_edge` is pad copper to pad copper -- the currency `decap_pin_distance`
@@ -379,15 +339,15 @@ _PROXIMITY_DEFAULT_BASIS = 'pad_edge'
 #: same declaration the same way. NOT a `min_mm` on `proximity[]`, which the
 #: brief refuses by name: this is a relation between two NET groups at a
 #: functional distance, not a copper clearance between two parts.
-_KEEP_AWAY_KEYS = {'rule', 'source', 'context'} | _FREE_TEXT_KEYS
+_KEEP_AWAY_KEYS = {'rule', 'note', 'source', 'context'}
 #: #1211. One declared channel copy: `from` and `to` name sheet INSTANCES
 #: (a sheet name or a path, as `place_pose replicate` takes them); the rest
 #: are that verb's own flags, so a declaration and a command line read
 #: alike. `tolerance_mm` is the grade's: how far a target part may sit from
 #: the source arrangement before it is reported.
 _REPLICATE_KEYS = {'from', 'to', 'anchor', 'allow_net_mismatch', 'only',
-                   'skip', 'search_mm', 'tolerance_mm', 'source',
-                   'context'} | _FREE_TEXT_KEYS
+                   'skip', 'search_mm', 'tolerance_mm', 'why', 'note',
+                   'source', 'context'}
 #: The default `replicate[].tolerance_mm`: the writer's coordinates are
 #: exact to 1e-6 mm, so a copy the tools made reads 0; this is room for a
 #: designer's hand copy snapped to a 0.05 mm grid.
@@ -403,7 +363,7 @@ _HEALTH_KEYS = {'bus_corridors', 'classes', 'zoned_blocks',
                 'plane_layers'}
 _CORRIDOR_KEYS = {'name', 'nets', 'width_mm'}
 _BUDGET_KEYS = {'overlap_area', 'oob_count', 'oob_amount'}
-_WAIVER_KEYS = {'pair', 'context'} | _FREE_TEXT_KEYS
+_WAIVER_KEYS = {'pair', 'reason', 'context'}
 # `context` deliberately has NO key set of its own, at the top level or on an
 # entry: it is the read-only slot where a run records provenance no rule will
 # ever grade. The four objects a human AUTHORS entry-by-entry accept one --
@@ -627,15 +587,6 @@ class Intent:
                 out.append((str(f['ref']), str(other)))
         return tuple(out)
 
-    def fixed_pose_courtyard_waivers(self) -> Tuple[Tuple[str, str], ...]:
-        """#1298: the `fixed_poses[].accept_courtyard_overlap` half of
-        `courtyard_waiver_pairs` -- each accepted ref with its entry's ref --
-        which check_assembly and the renderer hand to `grade_body_overlap`'s
-        courtyard-only channel (`courtyard_waivers`), so a declared pair is
-        waived there and a containment still gates."""
-        return tuple((str(f['ref']), str(other)) for f in self.fixed_poses
-                     for other in f.get('accept_courtyard_overlap') or ())
-
     def severity_of(self, rule: str, default: str = ERROR) -> str:
         return self.severity.get(rule, default)
 
@@ -742,10 +693,6 @@ def _reject_unknown(obj, allowed, where: str) -> None:
     if bad:
         raise IntentError(f"{where}: unknown key(s) {', '.join(bad)}. "
                           f"Known: {', '.join(sorted(map(str, allowed)))}")
-    # #1357: a row that takes free text takes it as a string, under any of
-    # its spellings -- checked here so no row type can forget.
-    if _FREE_TEXT_KEYS <= set(allowed):
-        _free_text_strings(obj, where)
 
 
 def _entry_context(entry, where: str) -> None:
@@ -1155,6 +1102,8 @@ def _fixed_pose_entries(raw: Dict, conns, must_lock) -> List[Dict]:
                 f"{where}.basis: {basis!r}, expected one of "
                 f"{', '.join(map(repr, _FIXED_POSE_BASES))} -- whose fact the "
                 f"pose is decides what a contradiction means")
+        if f.get('why') is not None and not isinstance(f['why'], str):
+            raise IntentError(f"{where}.why: expected a string")
         # #1060: a NAMED courtyard waiver. Literal refs (a glob would waive
         # parts nobody looked at), never the entry's own ref, no repeats, and
         # a `why` -- a waiver is a claim the author must be able to defend.
@@ -1179,12 +1128,11 @@ def _fixed_pose_entries(raw: Dict, conns, must_lock) -> List[Dict]:
             if len(set(acc)) != len(acc):
                 raise IntentError(
                     f"{where}.accept_courtyard_overlap repeats a reference")
-            if acc and not free_text(f).strip():
+            if acc and not str(f.get('why') or '').strip():
                 raise IntentError(
-                    f"{where}: accept_courtyard_overlap needs a `why` (or its "
-                    f"alias `note` / `reason`) -- it accepts a finding "
-                    f"KiCad's DRC reports, so it must say why the overlap "
-                    f"is the design")
+                    f"{where}: accept_courtyard_overlap needs a `why` -- it "
+                    f"accepts a finding KiCad's DRC reports, so it must say "
+                    f"why the overlap is the design")
         if ref in edge_refs:
             raise IntentError(
                 f"{where}: {ref} is also an `edge_connectors` entry. Stage 1 "
@@ -1300,8 +1248,9 @@ def _array_entries(raw: Dict, conns, must_lock, fixed_refs) -> List[Dict]:
                               f"{', '.join(map(repr, arr.AXES))}")
         if 'allow_mixed' in a and not isinstance(a['allow_mixed'], bool):
             raise IntentError(f"{where}.allow_mixed: expected true or false")
-        if a.get('source') is not None and not isinstance(a['source'], str):
-            raise IntentError(f"{where}.source: expected a string")
+        for k in ('why', 'note', 'source'):
+            if a.get(k) is not None and not isinstance(a[k], str):
+                raise IntentError(f"{where}.{k}: expected a string")
         out.append(dict(a))
     return out
 
@@ -1444,7 +1393,7 @@ def intent_from_dict(raw: Dict, source_path: str = '') -> Intent:
             rotation=rot,
             rotation_candidates=rot_cands,
             rigid=bool(b.get('rigid', False)),
-            note=free_text(b),
+            note=b.get('note', '') or '',
             context=b.get('context') or {},
         ))
         if not blocks[-1].refs and not blocks[-1].group:
@@ -1984,7 +1933,7 @@ def fixed_pose_violations(intent: Intent, pcb_data, pcb_file: str, *,
         poses[ref] = {'x': float(f['x']), 'y': float(f['y']),
                       'rot': (None if rot is None or rot == 'unknown'
                               else float(rot) % 360.0),
-                      'reason': free_text(f)
+                      'reason': str(f.get('why') or '')
                       or f"a {f.get('basis')} fixed pose"}
     if not poses:
         return out
@@ -2032,7 +1981,7 @@ def _fixed_pose_waiver_findings(intent: Intent, pcb_data, pcb_file: str, *,
     with `overlap_mm2: 0`), since a stale waiver is how a real overlap is
     later waved through."""
     out: List[Violation] = []
-    todo = [(str(f['ref']), str(o), free_text(f))
+    todo = [(str(f['ref']), str(o), str(f.get('why') or ''))
             for f in intent.fixed_poses
             for o in (f.get('accept_courtyard_overlap') or ())]
     if not todo:
@@ -2076,69 +2025,6 @@ def _fixed_pose_waiver_findings(intent: Intent, pcb_data, pcb_file: str, *,
                      (f"{ref}'s fixed pose waives courtyard overlap with "
                       f"{other}, and none is measured -- a stale waiver")),
             measured={'waives': other, 'overlap_mm2': round(area, 4)}))
-    return out
-
-
-def declared_pose_overlaps(fixed_poses, pcb_data, pcb_file: str, *,
-                           clearance: float, board_edge_clearance: float,
-                           waived=()) -> Tuple[List[Dict], List[Dict]]:
-    """#1298: `(courtyard, hard)` -- the pairs of declared `fixed_poses[]`
-    that conflict with each other AT their declared poses.
-
-    Measured by the plan check's own predicate (`seeder.
-    fixed_pose_pair_conflicts`, stage 0's `_fixed_pose_check`), once as the
-    intent stands and once with every conflicting pair waived, so the split
-    is exactly what a courtyard waiver changes there: `courtyard` are the
-    pairs whose conflict the waiver changes (their courtyards overlap, or a
-    pin lies under a courtyard), each with its unwaived `reason`; `hard` are
-    the pairs that still conflict waived -- pads or holes, which no waiver
-    covers -- each with what is left. A pair can be in both. `waived` are
-    the pairs the intent already waives, left out. Records are the
-    predicate's own (`pair`, `reason`, `poses`), sorted by pair."""
-    from .seeder import fixed_pose_pair_conflicts
-    import pose_score
-    if len(fixed_poses or ()) < 2:
-        return [], []
-    state = pose_score.make_state(pcb_data, pcb_file, clearance=clearance,
-                                  board_edge_clearance=board_edge_clearance)
-    done = frozenset(frozenset(p) for p in waived if len(p) == 2)
-    found = {frozenset(c['pair']): c for c in fixed_pose_pair_conflicts(
-        state, fixed_poses, waived=done)}
-    if not found:
-        return [], []
-    left = {frozenset(c['pair']): c for c in fixed_pose_pair_conflicts(
-        state, fixed_poses, waived=done | set(found))}
-    order = sorted(found, key=lambda k: found[k]['pair'])
-    return ([found[k] for k in order
-             if k not in left or left[k]['reason'] != found[k]['reason']],
-            [left[k] for k in order if k in left])
-
-
-def accept_declared_overlaps(doc: Dict, courtyard_only: Sequence[Dict]
-                             ) -> List[Tuple[str, str]]:
-    """#1298: write each `declared_pose_overlaps` courtyard pair into the
-    emitted intent `doc` as `fixed_poses[].accept_courtyard_overlap` on the
-    pair's first entry (the waiver is unordered), with a `note` saying who
-    wrote it and why -- explicit, in the file, where the author can delete
-    it to refuse the overlap instead. Returns the pairs written."""
-    by_ref = {str(f.get('ref')): f for f in doc.get('fixed_poses') or ()}
-    out: List[Tuple[str, str]] = []
-    for c in courtyard_only:
-        a, b = (str(r) for r in c['pair'])
-        f = by_ref.get(a)
-        if f is None:
-            continue
-        acc = list(f.get('accept_courtyard_overlap') or ())
-        if b in acc:
-            continue
-        f['accept_courtyard_overlap'] = acc + [b]
-        why = (f"check_floorplan --emit-intent (#1298): at their declared "
-               f"poses {a} and {b} overlap by courtyard ({c['reason']}); "
-               f"both poses are declared, so the overlap is the declared "
-               f"design -- delete {b} from accept_courtyard_overlap to refuse "
-               f"it instead")
-        f['note'] = (f"{f['note']}; {why}" if f.get('note') else why)
-        out.append((a, b))
     return out
 
 
@@ -3511,10 +3397,10 @@ class _Ctx:
         #961: TWO readings, on purpose. "Counted" is still the census number
         described below; "inside the band" is the band's own currency -- the
         drawn body where it can be measured (what `rule_edge_connector`
-        grades), else the same courtyard reading at ZERO margin (#1301: the
-        band is a mechanical measure, while the census counts a margin
-        graze). Both skip the part's own milled rings here, and the rule
-        does not, so they differ for a part that owns milled rings.
+        grades), else that census number. Where no body is measured the "one
+        number" below holds as it did before, including its old caveat: the
+        census skips the part's own milled rings and the rule does not, so
+        the two differ for a part that owns milled rings.
 
         Measured, run 26: an intent declaring `CON1 east overhang 0..0.5` and
         `legality_budget {oob_count: 0}` (the emitter bakes the pile's own 0)
@@ -3533,7 +3419,6 @@ class _Ctx:
         names it, two rules reporting one fact.
         """
         if self._oob_exempt is None:
-            from .connector_geometry import courtyard_overhang, geometry_for
             out: Dict[str, float] = {}
             for c in self.intent.edge_claims():
                 ref = c['ref']
@@ -3543,18 +3428,14 @@ class _Ctx:
                     continue
                 lo = float(lim.get('min', 0.0))
                 hi = float(lim['max'])
-                own = self.state._owned_rings(ref)  # noqa: SLF001
-                amt = self.gate.rect_outside_amount(part.rect,
-                                                    skip_rings=own)
+                amt = self.gate.rect_outside_amount(
+                    part.rect, skip_rings=self.state._owned_rings(ref))  # noqa: SLF001
                 # #961: "exempt" is decided on the band's OWN currency, the
                 # one `rule_edge_connector` grades -- the drawn body where it
-                # can be measured, the courtyard at zero margin where it
-                # cannot (#1301). `amt` still decides whether the census
-                # counted the part at all.
-                band, _basis, _body = _band_amount(
-                    self, ref, c.get('edge'), courtyard_overhang(
-                        geometry_for(self, self.pcb, self.pcb_file),
-                        part.rect, skip_rings=own))
+                # can be measured, this very reading where it cannot. `amt`
+                # still decides whether the census counted the part at all.
+                band, _basis, _body = _band_amount(self, ref, c.get('edge'),
+                                                   amt)
                 # The same body path that must still see copper off the
                 # outline (`rule_edge_connector`): a part with pads past the
                 # edge stays counted, whatever its body reads.
@@ -4945,7 +4826,6 @@ def rule_edge_connector(ctx) -> Iterator[Violation]:
     reporting it as a defect forever -- kept by `rule_legality` through
     `_Ctx.oob_exempt()`, for a declared part inside its own overhang band
     (it was a promise with no implementation until run 26 measured it)."""
-    from .connector_geometry import courtyard_overhang, geometry_for
     for c in ctx.intent.edge_connectors:
         ref = c['ref']
         part = ctx.parts.get(ref)
@@ -4968,26 +4848,20 @@ def rule_edge_connector(ctx) -> Iterator[Violation]:
                          f"place_intent_sides.py applies the declared face "
                          f"before seeding"),
                 measured={'side': part.side}, expected={'side': c['side']})
-        # #1301: the COURTYARD's overhang at ZERO margin. It was the occupancy
-        # reading at the gate's margin -- `margin - gap` inside the board,
-        # `overhang + margin` outside -- and the margin is max(clearance, edge
-        # clearance), which every routing step's DRC writeback rewrites, so
-        # one pose graded differently placed and routed (daplink: 3 errors
-        # after routing, nothing moved).
-        amount = courtyard_overhang(geometry_for(ctx, ctx.pcb, ctx.pcb_file),
-                                    part.rect)
+        amount = ctx.gate.rect_outside_amount(part.rect)
         lim = c.get('overhang_mm') or {}
         lo = float(lim.get('min', 0.0))
         hi = lim.get('max')
         # #961: the band is graded on the DRAWN BODY's overhang past the
         # outline -- summed over the sides it crosses, the form of the reading
         # it replaces -- at zero margin, wherever that body can be measured.
-        # Graded at a margin, the courtyard let esp_prog's USB1, 0.15 mm
-        # INSIDE its edge, read 0.10 and satisfy a band `check_drc
-        # --check-pad-edge` failed. Where no body can be read `band` IS
-        # `amount`, and `overhang_basis` says which it was. `amount` keeps its
-        # other job: the setback conjunct's no-overhang gate below, which
-        # reads the courtyard on either basis.
+        # `amount` is the occupancy reading at the gate's margin -- `margin -
+        # gap` inside the board, `overhang + margin` outside -- and graded
+        # alone it let esp_prog's USB1, 0.15 mm INSIDE its edge, read 0.10 and
+        # satisfy a band `check_drc --check-pad-edge` failed. Where no body
+        # can be read `band` IS `amount`, and `overhang_basis` says which it
+        # was. `amount` keeps its other job: the setback conjunct's
+        # no-overhang gate below, which #961 does not change.
         band, overhang_basis, body = _band_amount(ctx, ref, c.get('edge'),
                                                   amount)
         if band < lo - legality.EPS:
@@ -5131,9 +5005,6 @@ def rule_edge_connector(ctx) -> Iterator[Violation]:
             setback = INTERIOR_AFFINITY_MM
             _sev = WARN
         if setback is not None and amount <= legality.EPS:
-            # "No overhang" is the courtyard at ZERO margin (#1301): at the
-            # gate's margin a receptacle 0.52 mm inside read as overhanging
-            # at 0.55 and was never held to its seat, then failed it at 0.2.
             # The SEAT is a question about the part's BODY -- does its
             # mating face reach the edge -- on `seat_rect`, the basis
             # decided above. Measured on run 26's board: USB1's drawn fab
@@ -5217,13 +5088,12 @@ def _facing_tail(f) -> str:
             f"{f['disposition'].upper() if f['disposition'] == 'fail' else 'pass'}")
 
 
-def _band_amount(ctx, ref, edge, courtyard_amount):
+def _band_amount(ctx, ref, edge, legacy_amount):
     """`connector_geometry.band_amount` for a grade context: one geometry per
-    context, `courtyard_amount` the courtyard's reading at ZERO margin
-    (`connector_geometry.courtyard_overhang`, #1301)."""
+    context, the gate's own margin named in the legacy basis."""
     from .connector_geometry import band_amount, geometry_for
     return band_amount(geometry_for(ctx, ctx.pcb, ctx.pcb_file), ref, edge,
-                       courtyard_amount, 0.0)
+                       legacy_amount, ctx.gate.margin)
 
 
 def _unmodellable_pads(ctx, ref):
