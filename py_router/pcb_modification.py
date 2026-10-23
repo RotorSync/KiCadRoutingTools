@@ -477,20 +477,6 @@ def _safe_prune_net(net_id, prunable, vias, pads, zones,
     return kept, removed
 
 
-def _scan_window(pcb_data, threshold, net_clearances=None, track_clearances=None):
-    """Per-call effective scan window for a clearance check against foreign
-    copper: the largest distance at which the check could still fail.
-
-    Upstream removed this helper when it moved every foreign-copper kernel
-    onto a fixed `_FOREIGN_PAD_WINDOW` (5.0 mm) reach, which is already an
-    upper bound on `threshold + max_excess` for any real board. This fork's
-    call sites still pass a computed window, so keep the name and return the
-    same bound upstream now hard-codes -- never smaller than `threshold`.
-    """
-    from single_ended_routing import _FOREIGN_PAD_WINDOW
-    return max(threshold, _FOREIGN_PAD_WINDOW)
-
-
 def _pad_corner_radius_mod(pad):
     """Corner radius for the rounded-rect pad model (matches check_drc's
     point_to_pad_distance): circle/oval -> min(half), roundrect -> rratio*min,
@@ -648,7 +634,8 @@ def close_soft_joints(results, pcb_data: PCBData, scope_net_ids, config,
     from routing_constants import SOFT_JOINT_MIN_GAP
     from check_drc import point_to_pad_distance
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
-                                       _seg_foreign_via_dist, _seg_foreign_hole_dist)
+                                       _seg_foreign_via_dist, _seg_foreign_hole_dist,
+                                       _scan_window)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
     clr = config.clearance if clearance is None else clearance
     # NPTH holes are graded at the higher NPTH-to-track fab floor, not the
@@ -1342,7 +1329,7 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
     class), so an added connector never grazes a wider (impedance) neighbour."""
     from geometry_utils import segment_to_segment_distance, point_to_segment_distance
     from check_drc import segment_to_rect_distance
-    from single_ended_routing import _seg_foreign_hole_dist
+    from single_ended_routing import _seg_foreign_hole_dist, _scan_window
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
     half = width / 2
 
@@ -1362,7 +1349,7 @@ def _connector_clear(x1, y1, x2, y2, width, layer, net_id, pcb_data, clearance,
     # removing the violation in 99.96% of the geometries where it fires.
     npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE)
     if _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                              ) \
+                              window=_scan_window(pcb_data, npth_clr + half)) \
             < npth_clr + half - 1e-4:
         return False
     for s in pcb_data.segments:
@@ -3972,7 +3959,7 @@ def weld_redundant_grazing_detours(results, pcb_data: PCBData, scope_net_ids=Non
     Returns (detours_welded, nets_touched, original_segments_removed)."""
     from collections import defaultdict
     import numpy as np          # this module imports numpy per-function
-    from single_ended_routing import _seg_foreign_pad_dist, _seg_foreign_via_dist
+    from single_ended_routing import _seg_foreign_pad_dist, _seg_foreign_via_dist, _scan_window
     from clearance_batch import _seg_foreign_seg_dist_batch
     from check_connected import check_net_connectivity
 
@@ -4057,7 +4044,7 @@ def weld_redundant_grazing_detours(results, pcb_data: PCBData, scope_net_ids=Non
         win = _scan_window(pcb_data, eff + w / 2.0, net_clearances)
         if _seg_foreign_pad_dist(pcb_data, nid, x0, y0, x1, y1, layer,
                                  base_clearance=eff, net_clearances=net_clearances,
-                                 ) < thr:
+                                 window=win) < thr:
             return False
         # C3 (#bulk-profile): the foreign-SEGMENT term was a Python loop over
         # EVERY same-layer segment per call (O(scope x layer) -- the dominant
@@ -4072,7 +4059,7 @@ def weld_redundant_grazing_detours(results, pcb_data: PCBData, scope_net_ids=Non
             pcb_data, [nid], _np.array([x0]), _np.array([y0]),
             _np.array([x1]), _np.array([y1]), layer,
             net_clearances=net_clearances, base_clearance=eff,
-            )[0]
+            window=win)[0]
         if sd < thr:
             return False
         ax, ay, bx, by, wd, ef, nd, objs = _foreign_arrays(layer)
@@ -4394,16 +4381,17 @@ def _pad_grazes_fast(pcb_data, net_id, x1, y1, x2, y2, layer, w,
         _GRAZE_PAD_PREFILTER = (_os.environ.get('KICAD_GRAZE_PAD_PREFILTER', '1')
                                 .strip().lower() not in ('0', 'false', 'off', 'no'))
     if not _GRAZE_PAD_PREFILTER:
-        from single_ended_routing import _seg_foreign_pad_dist
+        from single_ended_routing import _seg_foreign_pad_dist, _scan_window
         eff = base_clearance if base_clearance is not None else 0.1
         thr = eff + w / 2.0 - 1e-4
         win = _scan_window(pcb_data, eff + w / 2.0, net_clearances)
         return (_seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       base_clearance=base_clearance,
                                       net_clearances=net_clearances,
-                                      ) < thr)
+                                      window=win) < thr)
     import numpy as np
-    from single_ended_routing import (_foreign_pad_arrays, _custom_pad_min_dist)
+    from single_ended_routing import (_foreign_pad_arrays, _custom_pad_min_dist,
+                                      _scan_window)
     from clearance_batch import _seg_foreign_pad_dist_batch
     eff = base_clearance if base_clearance is not None else 0.1
     thr = eff + w / 2.0 - 1e-4
@@ -4415,7 +4403,7 @@ def _pad_grazes_fast(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     sx = x1 + (x2 - x1) * _t; sy = y1 + (y2 - y1) * _t
     if custom and _custom_pad_min_dist(
             custom, net_id, list(zip(sx.tolist(), sy.tolist())),
-            base_clearance, ) < thr:
+            base_clearance, window=window) < thr:
         return True
     if cx.size == 0:
         return False
@@ -4451,7 +4439,7 @@ def _pad_grazes_fast(pcb_data, net_id, x1, y1, x2, y2, layer, w,
         pcb_data, [net_id], np.array([x1]), np.array([y1]),
         np.array([x2]), np.array([y2]), layer,
         base_clearance=base_clearance, net_clearances=net_clearances,
-        arrays=arr)[0]
+        window=window, arrays=arr)[0]
     return dmin < thr
 
 
@@ -4493,7 +4481,7 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
     # terminal-neck uses, so "grazes" matches what DRC flags. The circle model in
     # _prune_net_cycles.grazes only ORDERS cycle-edge drops, but here grazing GATES
     # removal, so an over-approximation would delete legitimate non-violating copper.
-    from single_ended_routing import _seg_foreign_pad_dist, _seg_foreign_via_dist
+    from single_ended_routing import _seg_foreign_pad_dist, _seg_foreign_via_dist, _scan_window
 
     routed_seg_ids = set()
     for r in results:
@@ -4536,7 +4524,7 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                 _seg_foreign_via_dist(pcb_data, s.net_id, s.start_x, s.start_y,
                                       s.end_x, s.end_y, s.layer,
                                       base_clearance=eff, net_clearances=net_clearances,
-                                      ) < thr):
+                                      window=win) < thr):
             return True
         if check_foreign_segments:
             slo_x, shi_x = min(s.start_x, s.end_x), max(s.start_x, s.end_x)
@@ -4672,17 +4660,17 @@ def prune_grazing_segments(results, pcb_data: PCBData, scope_net_ids=None,
                 # Removal would open a soft joint: neck to clear instead.
                 from single_ended_routing import (_seg_foreign_pad_dist as _fpd,
                                                   _seg_foreign_via_dist as _fvd,
-                                                  _fab_track_floor)
+                                                  _fab_track_floor, _scan_window)
                 eff = _eff(s.net_id)  # #436 own-net floor; foreign class folded
                 win = _scan_window(pcb_data, eff + s.width / 2.0, net_clearances)
                 d = min(_fpd(pcb_data, s.net_id, s.start_x, s.start_y,
                              s.end_x, s.end_y, s.layer,
                              base_clearance=eff, net_clearances=net_clearances,
-                             ),
+                             window=win),
                         _fvd(pcb_data, s.net_id, s.start_x, s.start_y,
                              s.end_x, s.end_y, s.layer,
                              base_clearance=eff, net_clearances=net_clearances,
-                             ))
+                             window=win))
                 if check_foreign_segments:
                     for o in pcb_data.segments:
                         if o.net_id == s.net_id or o.layer != s.layer or o is s:
@@ -4876,7 +4864,8 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
     from collections import defaultdict
     from check_connected import check_net_connectivity
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
-                                      _seg_foreign_via_dist, _seg_foreign_hole_dist)
+                                      _seg_foreign_via_dist, _seg_foreign_hole_dist,
+                                      _scan_window)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
 
     # NPTH (no-copper) drill holes are graded at the higher NPTH-to-track floor,
@@ -4920,7 +4909,7 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
                 _seg_foreign_via_dist(pcb_data, s.net_id, s.start_x, s.start_y,
                                       s.end_x, s.end_y, s.layer,
                                       base_clearance=eff, net_clearances=net_clearances,
-                                      ) < thr)
+                                      window=win) < thr)
 
     # A re-bent jog must also respect the board edge: the octolinear candidates
     # only clear FOREIGN COPPER, so a bend could otherwise be pushed off-board /
@@ -4966,18 +4955,18 @@ def nudge_grazing_octolinear(results, pcb_data: PCBData, scope_net_ids=None,
         win = _scan_window(pcb_data, eff + w / 2.0, net_clearances)
         d = min(_seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       base_clearance=eff, net_clearances=net_clearances,
-                                      ),
+                                      window=win),
                 _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       net_clearances=net_clearances, base_clearance=eff,
-                                      ),
+                                      window=win),
                 _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       net_clearances=net_clearances, base_clearance=eff,
-                                      ))
+                                      window=win))
         # NPTH drill holes at the higher NPTH-to-track floor (#370 B2): the
         # copper terms above never see a copper-less hole, so a re-bend could
         # land the jog across a mounting hole.
         hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                                    )
+                                    window=_scan_window(pcb_data, npth_clr + w / 2.0))
         return (d >= eff + w / 2.0 - 1e-4 and
                 hd >= npth_clr + w / 2.0 - 1e-4 and
                 edge_clears(x1, y1, x2, y2, w))
@@ -5194,7 +5183,8 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
     from check_connected import check_net_connectivity
     from geometry_utils import segment_to_segment_closest_points, segments_intersect
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
-                                      _seg_foreign_via_dist, _seg_foreign_hole_dist, _foreign_pad_arrays,
+                                      _seg_foreign_via_dist, _seg_foreign_hole_dist,
+                                      _scan_window, _foreign_pad_arrays,
                                       _foreign_seg_arrays, _foreign_via_arrays,
                                       _foreign_hole_capsules)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
@@ -5410,13 +5400,13 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
         if fld is not None:
             dirty, dminx, dminy, dres = _cf_dirty[layer]
             if not _cf_crosses_dirty(dirty, dminx, dminy, dres, x1, y1, x2, y2):
-                win_all = max(win(pcb_data, npth_clr + w / 2.0))
+                win_all = max(win, _scan_window(pcb_data, npth_clr + w / 2.0))
                 bnd = _cf_bound(fld, x1, y1, x2, y2)
                 if bnd is not None and bnd >= win_all:
                     return True
         pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                    base_clearance=eff, net_clearances=net_clearances,
-                                   )
+                                   window=win)
         if pd < eff + w / 2.0 - 1e-4:
             return False
         d = min(pd,
@@ -5440,7 +5430,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                 del pcb_data._foreign_pad_arr_cache
             pd_fresh = _seg_foreign_pad_dist(
                 pcb_data, net_id, x1, y1, x2, y2, layer,
-                base_clearance=eff, net_clearances=net_clearances, )
+                base_clearance=eff, net_clearances=net_clearances, window=win)
             if _saved is not None:
                 pcb_data._foreign_pad_arr_cache = _saved
             if abs(pd_fresh - pd) > 1e-6:
@@ -5474,24 +5464,24 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
             pd = _cf_pad_b(pcb_data, nids, x1s, y1s, x2s, y2s, layer,
                            base_clearance=eff,
                            net_clearances=net_clearances,
-                           )
+                           window=win)
             sd = _cf_seg_b(pcb_data, nids, x1s, y1s, x2s, y2s, layer,
                            net_clearances=net_clearances,
                            base_clearance=eff,
                            track_clearances=_trk_clr,
-                           )
+                           window=win)
             vd = _cf_via_b(pcb_data, nids, x1s, y1s, x2s, y2s,
                            layer,
                            net_clearances=net_clearances,
                            base_clearance=eff,
-                           )
+                           window=win)
             hd = _cf_hole_b(pcb_data,
                             nids,
                             x1s,
                             y1s,
                             x2s,
                             y2s,
-                            )
+                            window=hwin)
         else:
             pw_pad_, pw_seg_, pw_via_, pw_hole_ = arrays
             pd = (_cf_pad_b(pcb_data,
@@ -5503,7 +5493,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             layer,
                             base_clearance=eff,
                             net_clearances=net_clearances,
-                            
+                            window=win,
                             arrays=pw_pad_) if pw_pad_
                   else np.full(len(segs), 1e9))
             sd = (_cf_seg_b(pcb_data,
@@ -5516,7 +5506,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             net_clearances=net_clearances,
                             base_clearance=eff,
                             track_clearances=_trk_clr,
-                            
+                            window=win,
                             arrays=pw_seg_) if pw_seg_
                   else np.full(len(segs), 1e9))
             vd = (_cf_via_b(pcb_data,
@@ -5528,7 +5518,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                             layer,
                             net_clearances=net_clearances,
                             base_clearance=eff,
-                            
+                            window=win,
                             arrays=pw_via_) if pw_via_
                   else np.full(len(segs), 1e9))
             hd = (_cf_hole_b(pcb_data,
@@ -5537,7 +5527,7 @@ def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
                              y1s,
                              x2s,
                              y2s,
-                             
+                             window=hwin,
                              arrays=pw_hole_) if pw_hole_
                   else np.full(len(segs), 1e9))
         ok = ((pd >= eff + w / 2.0 - 1e-4) &
@@ -6809,7 +6799,8 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
     from collections import defaultdict
     from check_connected import check_net_connectivity
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
-                                      _seg_foreign_via_dist, _seg_foreign_hole_dist)
+                                      _seg_foreign_via_dist, _seg_foreign_hole_dist,
+                                      _scan_window)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
     from obstacle_map import resolve_hole_clearance
 
@@ -6895,10 +6886,10 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
         win = _scan_window(pcb_data, eff + w / 2.0, net_clearances)
         d = min(_seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       base_clearance=eff, net_clearances=net_clearances,
-                                      ),
+                                      window=win),
                 _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       net_clearances=net_clearances, base_clearance=eff,
-                                      ),
+                                      window=win),
                 _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                       net_clearances=net_clearances, base_clearance=eff))
         hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
@@ -6950,11 +6941,11 @@ def nudge_grazing_microshift(results, pcb_data: PCBData, scope_net_ids=None,
                 _seg_foreign_seg_dist(pcb_data, s.net_id, s.start_x, s.start_y,
                                       s.end_x, s.end_y, s.layer,
                                       net_clearances=net_clearances, base_clearance=eff,
-                                      ) < thr or
+                                      window=win) < thr or
                 _seg_foreign_via_dist(pcb_data, s.net_id, s.start_x, s.start_y,
                                       s.end_x, s.end_y, s.layer,
                                       net_clearances=net_clearances, base_clearance=eff,
-                                      ) < thr):
+                                      window=win) < thr):
             return True
         # NPTH-hole graze uses the higher NPTH-to-track floor (issue #308),
         # with each hole's own override folded into the distance (#760).
@@ -7190,7 +7181,7 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
     from collections import defaultdict
     from check_connected import check_net_connectivity
     from single_ended_routing import (_seg_foreign_pad_dist, _seg_foreign_seg_dist,
-                                      _seg_foreign_via_dist)
+                                      _seg_foreign_via_dist, _scan_window)
     from check_drc import (board_edge_geometry, _point_on_board,
                            _point_to_rings_distance)
     from geometry_utils import point_to_segment_distance
@@ -7283,16 +7274,16 @@ def nudge_grazing_vias(results, pcb_data: PCBData, scope_net_ids=None,
         win = _scan_window(pcb_data, eff + v.size / 2.0, net_clearances)
         if _seg_foreign_via_dist(pcb_data, v.net_id, v.x, v.y, v.x, v.y,
                                  copper_layers[0], base_clearance=eff,
-                                 net_clearances=net_clearances, ) < thr:
+                                 net_clearances=net_clearances, window=win) < thr:
             return True
         for lyr in copper_layers:
             if _seg_foreign_seg_dist(pcb_data, v.net_id, v.x, v.y, v.x, v.y,
                                      lyr, base_clearance=eff,
-                                     net_clearances=net_clearances, ) < thr:
+                                     net_clearances=net_clearances, window=win) < thr:
                 return True
             if _seg_foreign_pad_dist(pcb_data, v.net_id, v.x, v.y, v.x, v.y,
                                      lyr, base_clearance=eff,
-                                     net_clearances=net_clearances, ) < thr:
+                                     net_clearances=net_clearances, window=win) < thr:
                 return True
         return False
 
