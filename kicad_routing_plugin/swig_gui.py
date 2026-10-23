@@ -1099,7 +1099,7 @@ class RoutingDialog(wx.Dialog):
             ('bga_proximity_cost', 'BGA Prox. Cost:', defaults.BGA_PROXIMITY_COST, "Cost multiplier for routing near BGA pads"),
             ('stub_proximity_radius', 'Stub Proximity (mm):', defaults.STUB_PROXIMITY_RADIUS, "Radius around stubs to apply extra cost"),
             ('stub_proximity_cost', 'Stub Prox. Cost:', defaults.STUB_PROXIMITY_COST, "Cost for routing near stubs of other nets"),
-            ('neckdown_length', 'Neck-down (mm):', defaults.NECKDOWN_LENGTH, "Length of the pad-entry zone when a wide power route is necked down (issue #72): there the track takes the power width capped at the pad's short side where it fits, the default width only where it does not (#1318)"),
+            ('neckdown_length', 'Neck-down (mm):', defaults.NECKDOWN_LENGTH, "Length of narrow track from the pad when a wide power route is necked down (issue #72)"),
             ('neckdown_taper_length', 'Neck Taper (mm):', defaults.NECKDOWN_TAPER_LENGTH, "Length of the stepped narrow-to-wide width taper on necked routes (0 = abrupt)"),
             ('coplanar_gap', 'Coplanar Gap (mm):', defaults.COPLANAR_GAP, "#486: declare that impedance-controlled traces run through a same-layer ground pour this far away (edge to edge). >0 uses the coplanar-waveguide-over-ground model instead of microstrip -- a NARROWER trace for the same ohms. Pour the plane layers with a MATCHING zone clearance, then verify with check_impedance.py. 0 = plain microstrip."),
             ('via_proximity_cost', 'Via Prox. Multiplier:', defaults.VIA_PROXIMITY_COST, "Via cost multiplier in stub/BGA proximity zones (0 = no extra cost)"),
@@ -1978,11 +1978,6 @@ class RoutingDialog(wx.Dialog):
                 # reaches fanout too -- it is the step where a track-to-via
                 # teardrop matters most.
                 'add_teardrops': self.add_teardrops_check.GetValue(),
-                # #1318: the route tab's power nets/widths, as the planes tab
-                # takes them -- qfn_fanout lays a power net's stub at its
-                # width where it fits (qfn_fanout.py --power-nets). None when
-                # the fields are empty or the counts disagree.
-                **self._fanout_power_nets(),
                 # #693: the fanout tab's shared params were the ONE set that
                 # did not carry this, so its live-floor writeback had nothing
                 # to gate on. Unchecked must mean "change no DRC setting" on
@@ -2831,18 +2826,13 @@ class RoutingDialog(wx.Dialog):
             _qo = getattr(_ft, 'qfn_options', None)
             if _qo is not None:
                 for _n, _v in (('qfn_track_width', defaults.QFN_TRACK_WIDTH),
-                               ('qfn_clearance', defaults.QFN_CLEARANCE),
-                               # #1328: unchecked = the board's Default class,
-                               # qfn_fanout.py's omitted --clearance.
-                               ('qfn_clearance_check', False)):
+                               ('qfn_clearance', defaults.QFN_CLEARANCE)):
                     _ctl = getattr(_qo, _n, None)
                     if _ctl is not None:
                         try:
                             _ctl.SetValue(_v)
                         except Exception:
                             pass
-                if getattr(_qo, 'qfn_clearance', None) is not None:
-                    _qo.qfn_clearance.Enable(False)
         except Exception:
             pass
         try:
@@ -3162,21 +3152,6 @@ class RoutingDialog(wx.Dialog):
     def _get_selected_layers(self):
         """Get list of selected layers."""
         return [layer for layer, cb in self.layer_checks.items() if cb.GetValue()]
-
-    def _fanout_power_nets(self):
-        """#1318: ``{'power_nets', 'power_nets_widths'}`` from the route tab's
-        fields for the fanout tab (qfn_fanout.py --power-nets /
-        --power-nets-widths), both None when the fields are empty, unparsable
-        or of different lengths -- the CLI refuses a mismatch, and a fanout
-        that cannot read the widths lays every stub at its own width."""
-        nets = _split_net_list(self.power_nets_ctrl.GetValue()) or None
-        try:
-            widths = [float(w) for w in self.power_widths_ctrl.GetValue().split()] or None
-        except ValueError:
-            widths = None
-        if not nets or not widths or len(nets) != len(widths):
-            return {'power_nets': None, 'power_nets_widths': None}
-        return {'power_nets': nets, 'power_nets_widths': widths}
 
     def _selected_layer_costs(self):
         """Layer costs from the shared Basic-tab control, aligned to the

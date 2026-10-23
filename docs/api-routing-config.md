@@ -585,7 +585,7 @@ on the corpus.
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `power_tap_neckdown` | `True` | Retry failed wide power taps with a narrow neck from the pad |
-| `neckdown_length` | `2.5` | Length of the pad-entry zone at each pad end: the power width capped at the pad's short side where it fits, narrow only where it does not (#1318) |
+| `neckdown_length` | `2.5` | Length of the narrow section |
 | `neckdown_taper_length` | `0.5` | Taper from narrow to full width (0 = abrupt) |
 
 ### Clearance details and DRC margins
@@ -635,9 +635,7 @@ assert config.obstacle_clearance(some_default_net) == 0.15  # not in the map -> 
 - The map is **auto-read** from the sibling `.kicad_pro` netclasses by `route.py` /
   `route_diff.py` / the fanout and plane CLIs (and inside `batch_route` for any other
   caller). Only non-Default classes appear, so an all-Default board yields `{}`.
-  A net's classes come from `netclass_assignments`, the `netclass_patterns` globs
-  and, on a KiCad 6 project (`net_settings` schema 0-2), its `classes[].nets`
-  lists (#1304), all through `design_rules.project_class_membership`. Supply `--net-clearances <json>` (net name → mm) to override (`route.py`,
+  Supply `--net-clearances <json>` (net name → mm) to override (`route.py`,
   `route_diff.py`, `route_planes.py`). The GUI derives the
   same map from the live board, and the Advanced tab's **Net Clearances File** is
   `--net-clearances` there: the Route, Differential and Planes tabs then use the

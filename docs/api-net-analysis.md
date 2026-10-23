@@ -249,16 +249,6 @@ Both report **total net copper**. That equals the signal path only on a clean
 point-to-point net; on a multipoint/fly-by net, or one carrying a stub, it is
 the sum of every branch and matches no path at all.
 
-Each via is charged as **KiCad's length DRC** charges it (#1313,
-`kicad_via_length`): the barrel between the outermost and innermost of its
-layers where a same-net track has an endpoint exactly at the via, or a
-same-net pad is centred on it (a via-in-pad joins the pad's layer). One joined
-layer charges nothing. A via-in-pad on F.Cu whose track leaves on In1.Cu is
-charged F.Cu→In1.Cu, not the whole stack. On routed_output (10 layers,
-1.59 mm) this matches kicad-cli 10.0.0's `length_out_of_range` actuals to
-0.1 µm on every routed net it reported. `calculate_route_length` — the
-router's own measure, used for meander sizing — still charges the full span.
-
 ```python
 pin_pair_path_length(pcb_data, net_id, pad_a, pad_b, tolerance=0.02)
     -> Optional[float]
@@ -270,10 +260,7 @@ carry their length, coincident endpoints and T-junctions join at zero cost,
 and a via crosses its span at the barrel length from the stackup. Pads and vias
 attach by copper **overlap** (a track ends anywhere inside them, not on their
 centre), and their own pad/barrel copper is not charged — matching how KiCad
-measures track length. A **via-in-pad** — a via whose centre lies in the pad —
-joins that pad on every layer both carry, so a via centred in an SMD pad whose
-tracks leave on an inner layer reaches its pad through the barrel (#1314;
-before, the pad met only track ends and such a net read as not joined).
+measures track length.
 
 Returns `None` when no track path joins the two pads: an unrouted or broken
 net, or one whose pads meet only through a **zone** (pours are not traversed).
@@ -342,64 +329,6 @@ print(f"{net_copper_length(pcb, nid):.2f} mm of copper, "
       f"match length {net_match_length(pcb, nid)}")
 # 3.64 mm of copper, match length None
 # -> fanout stubs only: the net is not routed, so it has no length to match.
-```
-
-### Differential-pair copper: coupling and skew (#1303)
-
-```python
-diff_pair_coupling(pcb_data, p_net_id, n_net_id, gap_min=None, gap_max=None,
-                   epsilon=KICAD_DRC_EPSILON_MM, index=None) -> dict
-diff_pair_skew(pcb_data, p_net_id, n_net_id, tolerance=0.02) -> dict
-diff_pair_copper(pcb_data, p_net_id, n_net_id, gap_min=None, gap_max=None,
-                 index=None) -> dict        # both, rounded to 0.1 um
-CopperIndex(pcb_data)                       # build once per board state
-```
-
-What a pair's copper delivers, measured as KiCad's DRC measures it. Coupling
-is KiCad 10.0.0's diff-pair coupling test (`drc_test_provider_diff_pair_
-coupling.cpp`) in KiCad's own integer geometry (`kicad_seg.py`): for every P
-track and every N track on one layer whose lines are parallel (they do not
-meet inside the int32 coordinate range -- a few nm off parallel still counts),
-the parts facing each other are a candidate; its gap is their distance minus
-the two half widths; it counts when nothing else lies on the one line KiCad
-checks between P and N (a track or via touching the span's ends, or a pad a
-parent track leaves, does not block) and, given a window, the gap is in
-`[gap_min - 0.5 um, gap_max + 0.5 um]`. Returns `coupled_mm`, `length_p_mm` /
-`length_n_mm` (tracks only, as KiCad's test sums them), `uncoupled_mm` (=
-`max(P, N) - coupled`, KiCad's `diff_pair_uncoupled` actual), `coupled_by_layer`,
-`layers_p` / `layers_n`, and `arc_chords` (tracks parsed from `(arc ...)`, which
-the parser linearises -- nonzero means the figures are approximate).
-`diff_pair_skew` is each member's `net_match_length(mode='total')` and their
-difference, `None` while a member's pads are not joined. On a routed imx6ulz
-board and a ten-case fixture both matched kicad-cli 10.0.0's actuals to 0.1 um.
-
-```python
-net_signal_length(pcb_data, net_id, tolerance=0.02) -> Optional[float]
-```
-
-What a net's copper will measure once the post-route cleanup has trimmed it,
-read off a board that still carries the trimmings (#1303): the pad-to-pad path
-of a 2-pad net (`pin_pair_path_length`; a loop collapses to it), the copper of
-a larger net with every dead-end branch trimmed, plus every pad's pad-to-die;
-`None` while the pads are not joined. Intra-pair matching measures its two legs
-with it.
-
-The gap window is the caller's: `check_drc` and `board_score` pass the pair's
-binding `diff_pair_gap` (`design_rules.DesignRules`), as KiCad does;
-route_diff passes the gap it routed the pair at, up to 1.5x
-(`diff_pair_custody.measure_pair_copper`), because with no maximum KiCad also
-counts single-ended legs that happen to run parallel at 3-6x the gap.
-
-```python
-from kicad_parser import parse_kicad_pcb
-from net_queries import diff_pair_copper
-
-pcb = parse_kicad_pcb('kicad_files/rp2350_fpga_eensy_prePlane.kicad_pcb')
-ids = {n.name: i for i, n in pcb.nets.items()}
-r = diff_pair_copper(pcb, ids['/RP2354A/USB_D+'], ids['/RP2354A/USB_D-'])
-print(f"coupled {r['coupled_mm']} mm, uncoupled {r['uncoupled_mm']} mm, "
-      f"skew {r['skew_mm']} mm")
-# coupled 1.8 mm, uncoupled 0.7294 mm, skew 0.0366 mm
 ```
 
 ### Ground domains

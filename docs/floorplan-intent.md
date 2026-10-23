@@ -129,10 +129,9 @@ exists to prevent, one level down. The message names the key that was wrong and
 lists the ones that were accepted:
 
 ```
-edge_connectors[0]: unknown key(s) max_setback. Known: along_edge_band,
-center_on_edge, class, context, edge, max_setback_mm, note,
-observed_overhang_mm, overhang_capped, overhang_mm, reason, ref, side, source,
-suspect, suspect_reason, why
+edge_connectors[0]: unknown key(s) max_setback. Known: class, context, edge,
+max_setback_mm, note, observed_overhang_mm, overhang_capped, overhang_mm, ref,
+source, suspect, suspect_reason
 ```
 
 | object | keys |
@@ -140,37 +139,26 @@ suspect, suspect_reason, why
 | top level | `schema`, `kind`, `board`, `units`, `min_reader`, `envelope`, `defaults`, `blocks`, `keepouts`, `edge_connectors`, `decaps`, `must_lock`, `legality_budget`, `health`, `severity`, `overlap_waivers`, `assembly`, `proximity`, `dispositions`, `arrays`, `fixed_poses`, `context` |
 | `envelope` | `rect`, `tolerance_mm` |
 | `defaults` | `zone_tolerance_mm` |
-| `blocks[]` | `name`, `group`, `refs`, `zone`, `side`, `exclusive`, `tolerance_mm`, `rotation`, `rotation_candidates`, `rigid` (#1052: `true` opts the block into moving as one piece; needs `min_reader` 7), `why` (or `note` / `reason`), `context` |
-| `keepouts[]` | `name`, `rect`, `circle`, `sides`, `allow`, `why` (or `note` / `reason`), `context` |
-| `edge_connectors[]` | `ref`, `edge`, `overhang_mm`, `max_setback_mm`, `center_on_edge`, `along_edge_band`, `side` (#959: `F`/`B`, the connector's face, graded as the advisory `edge_connector_side`; needs `min_reader` 6), `class`, `why` (or `note` / `reason`), `context`, and the emitter-written `source`, `suspect`, `suspect_reason`, `overhang_capped`, `observed_overhang_mm` |
+| `blocks[]` | `name`, `group`, `refs`, `zone`, `side`, `exclusive`, `tolerance_mm`, `rotation`, `rotation_candidates`, `rigid` (#1052: `true` opts the block into moving as one piece; needs `min_reader` 7), `note`, `context` |
+| `keepouts[]` | `name`, `rect`, `circle`, `sides`, `allow`, `note`, `context` |
+| `edge_connectors[]` | `ref`, `edge`, `overhang_mm`, `max_setback_mm`, `center_on_edge`, `along_edge_band`, `side` (#959: `F`/`B`, the connector's face, graded as the advisory `edge_connector_side`; needs `min_reader` 6), `class`, `note`, `context`, and the emitter-written `source`, `suspect`, `suspect_reason`, `overhang_capped`, `observed_overhang_mm` |
 | `edge_connectors[].overhang_mm` | `min`, `max` |
 | `edge_connectors[].center_on_edge` | `tolerance_mm` (required — see below) |
 | `edge_connectors[].along_edge_band` | `from`, `to` |
 | `decaps` | `max_distance_mm`, `exempt`, `search_radius_mm`, `max_pin_distance_mm`, `pin_functions`, `same_side`, and the `--decaps-from`-written `within_radius_refs` / `within_radius_mm` (#1142: the caps the reference keeps within that radius of their chip, each held to it per cap; the two come together, need `max_distance_mm`, must match `search_radius_mm`, and need `min_reader` 8) |
-| `assembly` | `sides` (`"F"`, `"B"` or `"both"`), `body_edge_mm` (#1255: the least distance in mm a component body may sit from the board edge, which arms check_assembly's `body_edge_band` gate; needs `min_reader` 9), `why` (or `note` / `reason`), `context` |
-| `proximity[]` | `ref`, `near`, `max_mm`, `basis` (`"pad_edge"` or `"body"`), `pads`, `why` (or `note` / `reason`), `context`, and the compiler-written `source` |
-| `keep_away[]` | `rule` (ONE rule in route.py's `--keep-away` syntax, `AGGRESSOR:VICTIM:GAP`), `why` (or `note` / `reason`), `context`, and the compiler-written `source` (#1253; see "`keep_away[]`" below; needs `min_reader` 10) |
-| `replicate[]` | `from` (a sheet instance: its name or path, as `place_pose replicate --from` takes it), `to` (a list of them), `anchor`, `allow_net_mismatch` (`REF.PAD` entries), `only` or `skip` (refs; not both), `search_mm`, `tolerance_mm`, `why` (or `note` / `reason`), `context`, `source` (#1211; see "`replicate[]`" below; needs `min_reader` 11) |
-| `arrays[]` | `name`, `members` (an ORDERED list of literal refs, at least two), `serves` (a ref, or `"unknown"`), `order` (`"pin"`, `"declared"` or `"unknown"`), `rotation` (degrees, `"shared"` or `"unknown"`), `pitch_mm` (`"auto"` or mm), `axis` (`"auto"`, `"x"` or `"y"`), `allow_mixed`, `why` (or `note` / `reason`), `context`, and the compiler-written `source` (#1051; see "Arrays" below; needs `min_reader` 7) |
-| `fixed_poses[]` | `ref`, `x`, `y`, `rot` (degrees or `"unknown"`), `side` (`"F"`, `"B"` or `"unknown"`), `basis` (`"declared"` or `"mechanical"`), `why` (or `note` / `reason`), `context`, `accept_courtyard_overlap` (a list of literal refs, #1060) (#1054; see "Fixed poses" below; needs `min_reader` 7) |
+| `assembly` | `sides` (`"F"`, `"B"` or `"both"`), `body_edge_mm` (#1255: the least distance in mm a component body may sit from the board edge, which arms check_assembly's `body_edge_band` gate; needs `min_reader` 9), `why`, `context` |
+| `proximity[]` | `ref`, `near`, `max_mm`, `basis` (`"pad_edge"` or `"body"`), `pads`, `note`, `context`, and the compiler-written `source` |
+| `keep_away[]` | `rule` (ONE rule in route.py's `--keep-away` syntax, `AGGRESSOR:VICTIM:GAP`), `note`, `context`, and the compiler-written `source` (#1253; see "`keep_away[]`" below; needs `min_reader` 10) |
+| `replicate[]` | `from` (a sheet instance: its name or path, as `place_pose replicate --from` takes it), `to` (a list of them), `anchor`, `allow_net_mismatch` (`REF.PAD` entries), `only` or `skip` (refs; not both), `search_mm`, `tolerance_mm`, `why`, `note`, `context`, `source` (#1211; see "`replicate[]`" below; needs `min_reader` 11) |
+| `arrays[]` | `name`, `members` (an ORDERED list of literal refs, at least two), `serves` (a ref, or `"unknown"`), `order` (`"pin"`, `"declared"` or `"unknown"`), `rotation` (degrees, `"shared"` or `"unknown"`), `pitch_mm` (`"auto"` or mm), `axis` (`"auto"`, `"x"` or `"y"`), `allow_mixed`, `why`, `note`, `context`, and the compiler-written `source` (#1051; see "Arrays" below; needs `min_reader` 7) |
+| `fixed_poses[]` | `ref`, `x`, `y`, `rot` (degrees or `"unknown"`), `side` (`"F"`, `"B"` or `"unknown"`), `basis` (`"declared"` or `"mechanical"`), `why`, `context`, `accept_courtyard_overlap` (a list of literal refs, #1060) (#1054; see "Fixed poses" below; needs `min_reader` 7) |
 | `legality_budget` | `overlap_area`, `oob_count`, `oob_amount` (`oob_area` refused — see below) |
 | `health` | `bus_corridors`, `classes`, `block_displacement_mm`, `ignore_net_ids`, `max_fanout`, `zoned_blocks`, `affinity_exempt_nets`, `affinity_exempt_net_ids`, `plane_layers` |
 | `health.bus_corridors[]` | `name`, `nets`, `width_mm` |
 | `severity` | any of the 44 rule names below |
-| `overlap_waivers[]` | `pair`, `why` (or `note` / `reason`), `context` |
+| `overlap_waivers[]` | `pair`, `reason`, `context` |
 | `dispositions` | `rules`, `withheld`, `refs`, `contradictions` -- each `{key: why}`, a non-empty written reason (#959; see "The rule roster" below) |
 | `must_lock` | a list of reference globs (no nested keys) |
-
-**A row's free text is `why`, on every row type (#1357).** `note` and
-`reason` are aliases with the same meaning, accepted wherever `why` is: the
-author's reason for the row, which no rule grades. Readers take whichever
-spelling the row carries (all of them, joined with `; `, when it carries more
-than one), so `fixed_poses[].accept_courtyard_overlap`'s required reason may
-be spelled any of the three ways. Each must be a string. The emitter writes
-`note` for its own remarks, which is the same slot. A truly unknown key is
-still refused. Before #1357 the spelling depended on the row --
-`proximity[]` refused `why` and `fixed_poses[]` refused `note` -- so a reason
-written the way the neighbouring row spelled it cost the run its intent.
 
 A measured `blocks[].rotation` for a large IC on a pile is what
 `py_placer/rank_rotations.py --write-intent` writes (#1113): it seeds the board
@@ -480,44 +468,16 @@ refused), must not name the entry's own ref, and must be on the board (else the
 pose is refused, and the grade raises `fixed_pose_unresolved`). The measured
 overlap is disclosed in `fixed_seated[ref].courtyard_waived`, in a stage-0 note,
 and in the grade as `fixed_pose_overlap_waived` (**warn**; a waiver that
-measures no overlap says so too). Stage 0 and the plan check read it through
-`Intent.courtyard_waiver_pairs`; since #1298 `check_assembly --intent` and
-`render_placement --intent` read it too (`Intent.fixed_pose_courtyard_waivers`,
-handed to `grade_body_overlap(courtyard_waivers=...)`), COURTYARD ONLY: the
-pair's courtyard overlap, and a frame pin under the courtyard, are waived and
-listed as waived -- label `fixed_pose_accepted`, the section `COURTYARD
-ACCEPTED BY A DECLARED POSE`, JSON `courtyard_fixed_pose_waived` -- whatever
-the parts' class or KiCad lock, like an `overlap_waivers[]` pair. It is NOT
-one: those also exempt the drawn-body containment gate, and this does not, so
-one part sitting inside the other's drawn body still gates, as do pads and
-holes. A named ref the board lacks is a WARNING there, and a pair whose
-courtyards do not overlap a note (`courtyard_waivers_unresolved` /
-`_unused`). Stage 0 does honour an
+measures no overlap says so too). The waiver is read by stage 0 only
+(`Intent.courtyard_waiver_pairs`): it is NOT an `overlap_waivers[]` pair, whose
+consumers also exempt the drawn-body containment gate, so `check_assembly` and
+`render_placement` still judge the pair's bodies. Stage 0 does honour an
 `overlap_waivers[]` pair's courtyard the same way. Nor does it spend the
 overlap: the pair's area still counts in `legality.overlap_area` and in
 `plan_check`'s `plan_fixed_overlap` (a warn) and its budget, since the board
 carries exactly the finding KiCad's DRC reports -- declare the budget to fit
 it. A pose also overlapping a part the waiver does not name (U30 and
 TP2, once TP2 is placed or declared) is still refused.
-
-**Declared poses that overlap each other (#1298).** A human layout's poses,
-compiled from `mechanical.json` or the brief, can overlap each other -- on
-glasgow_revC J5's courtyard overlaps MK2's by 4.07 mm2 and each fiducial sits
-in a mounting hole's; on CM5_MINIMA_3 the two module halves overlap by
-14.58 mm2 -- and compiled silently they made every placement that honours the
-intent NOT BUILDABLE on a pair no move can clear. `check_floorplan
---emit-intent` therefore measures the emitted `fixed_poses[]` against each
-other with the plan check's own predicate (`floorplan.declared_pose_overlaps`,
-stage 0's `_fixed_pose_check`) and, for every pair whose COURTYARDS overlap
-there, writes the other ref into one entry's `accept_courtyard_overlap`, with a
-`note` saying who wrote it and why, and prints a WARNING naming each pair. The
-waiver is explicit, in the file, where the author can delete a ref to refuse
-the overlap instead; check_assembly never infers one. A pair that also
-conflicts by pad clearance or by holes (glasgow's fiducials against their
-mounting holes' copper ring, CM5's module halves' shared holes) is named in a
-second WARNING: no waiver covers pads or holes, so stage 0 and the plan check
-still refuse it until a pose moves. Both lists are in the emitted intent's
-`context.declared_pose_overlaps` (`accepted`, `hard`).
 
 **A shared ORIGIN is a stack only when something physical is shared
 (#1204).** check_assembly's COINCIDENT ORIGINS conjunct (run 19: three parts
@@ -746,22 +706,20 @@ it replaces, the graded number is summed over every side the body crosses, so
 a corner part counts both sides. For a body that crosses only its declared
 edge, it is exactly that edge's overhang.
 
-When no body can be measured, the band is graded on the courtyard's
-occupancy reading, at **zero margin** since #1301 (basis
-`legacy_occupancy@margin=0`; see below). Unmeasurable cases include a
-courtyard-only part, an arc in the Fab drawing, a non-rectangular outline, an
-entry with no `edge`, and a drawn envelope that does not enclose the centroid
-of its own pads (a pin-1 marker is not a body).
+When no body can be measured, the band is graded exactly as before, on the
+occupancy reading. Unmeasurable cases include a courtyard-only part, an arc
+in the Fab drawing, a non-rectangular outline, an entry with no `edge`, and a
+drawn envelope that does not enclose the centroid of its own pads (a pin-1
+marker is not a body).
 
 **The copper rule above follows the body**, so identical geometry can be
 graded two ways: a violation when the library drew a body, and the old band
 arithmetic when it did not. The reason is not that the legacy reading sees
 the copper — it sees it only when the occupancy rect it measures (the
 courtyard, or the pad box when the part draws no courtyard) happens to
-enclose the pads. The reason is that the legacy path kept the occupancy
-reading of the courtyard, deliberately, so that #961 could not move a board it
-cannot measure (#1301 then took the margin out of that reading). The gap
-that leaves is real: on the legacy reading nothing
+enclose the pads. The reason is that the legacy path grades **exactly** as it
+did before #961, deliberately, so that this change cannot move a board it
+cannot measure. The gap that leaves is real: on the legacy reading nothing
 grades pad copper against the outline at all, so a part whose courtyard does
 not enclose its pads can carry copper past the edge unnamed, on `main` and on
 this branch alike. `check_drc --check-pad-edge` is the channel that names it.
@@ -770,48 +728,12 @@ body is unmeasured and it takes the legacy path — though its own copper sits
 0.28 mm inside the outline, 0.27 mm short of that board's 0.55 mm floor,
 which is a clearance question rather than a containment one.)
 Nothing is withheld or abstained, and the basis says which reading was used.
-The nearest-edge identity, the class setback defaults and the
-`connector_affinity` warning are **unchanged**; the seat conjunct's "no
-overhang" gate reads the courtyard at zero margin (#1301, below).
-`_Ctx.oob_exempt` grades the band in the same currency as the rule, and so
-does the seeder's `edge_seat_ok` on a drawn body (on a courtyard it keeps
-the gate-margin reading, #1301 below). `edge_seat_ok` refuses a pose whose pad copper
+The seat conjunct's "no overhang" gate, the nearest-edge identity, the class
+setback defaults and the `connector_affinity` warning are **unchanged**. The
+seeder's `edge_seat_ok` and `_Ctx.oob_exempt` grade the band in the same
+currency as the rule, and `edge_seat_ok` refuses a pose whose pad copper
 leaves the outline for the same reason the rule names it: otherwise the
 search hands the grade a seat it will reject.
-
-### The overhang band takes no margin (#1301)
-
-The courtyard reading used to be taken at the gate's margin,
-`max(clearance, board edge clearance)`, so a courtyard flush with the edge
-read the margin and one `x` past it read `x + margin`. Every routing step's
-DRC writeback rewrites both inputs to that margin (the edge rule is pinned to
-the fab floor, the Default class can descend), so the same pose read
-differently before and after routing. Measured on daplink, nothing moved:
-J2/J3 read 7.0062 placed (margin 0.55) and 6.6562 routed (margin 0.2), P1
-1.0500 and 0.7000, and three band errors appeared after routing.
-
-The band is a **mechanical** measure: an overhang of `x` reads `x` at any
-margin. Both currencies take none -- the drawn body (as before) and the
-courtyard (`legacy_occupancy@margin=0`) -- and so does the seat conjunct's
-"no overhang" test, which used to let a receptacle 0.52 mm inside its edge
-count as overhanging at a 0.55 margin, skipping its seat tolerance, and fail
-it at 0.2. The grade reads the courtyard through
-`connector_geometry.courtyard_overhang` and the grouped flow's edge seat
-reads it the same way. `place_seed`'s seeder is left as it was: it still seats
-a courtyard at the gate's margin, so on a courtyard-only part it can write a
-seat that the grade reports. That happens with a band whose `min` is above
-zero, or with a receptacle that sits within the margin of its edge. Write a band
-as the distance the part reaches past the edge; never add the board's edge
-margin to it. A band written in the old currency reads `margin` too high:
-daplink's hand-written J2/J3 `{7.0, 7.4}` and P1 `{1.05, 1.35}` both added
-0.55, and now read 6.4562 and 0.5000 against them, on the placed and routed
-boards alike. The pad-copper edge clearance (`pad_copper_edge`) and the
-occupancy census (`oob_count`) still read the board's edge floor, which is a
-clearance question, not an overhang. On a board whose
-`min_copper_edge_clearance` is unset, that floor is the fab edge floor every
-routing step writes back (0.20 mm, source `fab edge floor (what routing
-writes)`), no longer a fixed 0.55 mm, so it too reads the same before and
-after routing.
 
 The seat's own tests carry a 0.02 mm tolerance, and the grade's does not
 (#987). `edge_seat_ok` accepts a band reading within 0.02 mm of the band, and
@@ -828,10 +750,10 @@ its edge, and does not trade the band for a setback: an inward move that
 leaves an `edge_receptacle` no overhang is refused. Otherwise the
 pose is kept and the grade reports it as before. What that leaves, measured:
 a band `min` that can only be met by moving pad copper into, or deeper into,
-the board-edge floor. (A `{min: 0, max: 0}` band on a courtyard-only
-receptacle could not meet both the band and the 0.5 mm receptacle setback at
-a 0.55 mm gate margin; read at zero margin since #1301, a flush courtyard
-meets both.)
+the board-edge floor,
+and a `{min: 0, max: 0}` band on a courtyard-only receptacle at a 0.55 mm gate
+margin. The latter cannot meet both the band and the 0.5 mm receptacle
+setback, whatever the seat does.
 
 The board-edge FLOOR on that copper is a preference of the seat, not a
 conjunct (#975). At each rotation, when the seat the ladder always chose leaves
@@ -911,7 +833,7 @@ board's own (`containment_inherited`), named and not charged: declare it in
 Every declared connector on the board gets a row in `edge_connector_evidence`
 (`--json`), including passing ones. Each row carries:
 - `overhang_mm` and `overhang_basis` (`body:<layer>`, e.g. `body:F.Fab`,
-  `body:B.Fab`, `body:F.SilkS`, or `legacy_occupancy@margin=0`), plus the
+  `body:B.Fab`, `body:F.SilkS`, or `legacy_occupancy@margin=<m>`), plus the
   limit and a disposition;
 - the body's signed position, setback and other-edge overhang, or
   `body_unmeasured_reason`;
@@ -2271,12 +2193,7 @@ supply owner (#1249):
 **Who owns caps (#1249).** The parts asked about are the cap owners
 `groups.chip_refs` names -- the same set the tether election, the quench's
 tether terms and the seeder's pin stages read. An owner is an IC by shape (four
-or more copper pads, not a single row, and not a passive by role: #1351 drops a
-part the role table calls a resistor, diode or LED, or a resistor network
-(`RN`, `R_Array_*`), unless a pin of it is typed or named as a supply pin on a
-rail or its name says it is an addressable LED -- so rp2350's pull-up arrays
-RN1/RN2 and its RGB LED D1 no longer own the +3V3 caps, while an SK6812 still
-owns its VDD cap), or a **supply owner**: a part with at
+or more copper pads, not a single row), or a **supply owner**: a part with at
 least three copper pads and no `part_class` that has a pad typed `power_out`,
 or that `board_context`'s role table calls a `regulator`
 (`placement/roles.py`), or that has exactly three copper pads on three nets --
