@@ -191,31 +191,31 @@ def _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     from single_ended_routing import (_seg_foreign_pad_dist,
                                       _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist,
-                                      _seg_foreign_hole_dist,
-                                      _scan_window)
+                                      _seg_foreign_hole_dist)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
     npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE)
-    win = _scan_window(pcb_data, clearance + w / 2.0)
+    from single_ended_routing import _FOREIGN_PAD_WINDOW
+    win = max(clearance + w / 2.0, _FOREIGN_PAD_WINDOW)
     pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                base_clearance=clearance,
                                net_clearances=net_clearances,
-                               window=win)
+                               )
     if pd < clearance + w / 2.0 - 1e-4:
         return False
     sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
                                base_clearance=clearance,
-                               window=win)
+                               )
     if sd < clearance + w / 2.0 - 1e-4:
         return False
     vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
                                base_clearance=clearance,
-                               window=win)
+                               )
     if vd < clearance + w / 2.0 - 1e-4:
         return False
     hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                                window=_scan_window(pcb_data, npth_clr + w / 2.0))
+                                )
     if hd < npth_clr + w / 2.0 - 1e-4:
         return False
     return True

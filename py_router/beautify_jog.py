@@ -128,11 +128,11 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     from single_ended_routing import (_seg_foreign_pad_dist,
                                       _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist,
-                                      _seg_foreign_hole_dist,
-                                      _scan_window)
+                                      _seg_foreign_hole_dist)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
     npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE)
-    win = _scan_window(pcb_data, clearance + w / 2.0)
+    from single_ended_routing import _FOREIGN_PAD_WINDOW
+    win = max(clearance + w / 2.0, _FOREIGN_PAD_WINDOW)
     if field is not None:
         from clearance_field import field_lower_bound
         req = clearance + w / 2.0 - 1e-4
@@ -141,21 +141,21 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
             return True
     pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                base_clearance=clearance,
-                               net_clearances=net_clearances, window=win)
+                               net_clearances=net_clearances, )
     if pd < clearance + w / 2.0 - 1e-4:
         return False
     sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
-                               base_clearance=clearance, window=win)
+                               base_clearance=clearance, )
     if sd < clearance + w / 2.0 - 1e-4:
         return False
     vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
-                               base_clearance=clearance, window=win)
+                               base_clearance=clearance, )
     if vd < clearance + w / 2.0 - 1e-4:
         return False
     hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
-                                window=_scan_window(pcb_data, npth_clr + w / 2.0))
+                                )
     if hd < npth_clr + w / 2.0 - 1e-4:
         return False
     # Fix 2: keepout + board-edge clearance must be in the foreign set.
