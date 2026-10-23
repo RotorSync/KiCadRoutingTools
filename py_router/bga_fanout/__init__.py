@@ -676,6 +676,44 @@ def ball_has_copper(pad, vias, tracks, track_width: float = 0.0) -> bool:
         for t in tracks)
 
 
+
+def unserved_nets(footprint, pcb_data, names, tracks, vias,
+                  track_width: float = 0.0) -> List[str]:
+    """The nets of `names` (a fanout's failed list) still UNESCAPED: one of
+    their pads on `footprint` has no copper (ball_has_copper, over this run's
+    `tracks`/`vias` and the board's own copper of those nets). In first-seen
+    order, once each.
+
+    The engines record a failure per ROUTE, so a multi-ball net (a rail)
+    whose one given-up route's ball is still served -- by another route, a
+    strap, a via -- was reported unescaped: daisho U1's summary listed V1P2,
+    every one of whose 50 balls had copper, and counted it as both escaped
+    and failed. A name with no pad on the part is kept (nothing says it
+    escaped)."""
+    if not names:
+        return []
+    want = set(names)
+    pads: Dict[str, List] = {}
+    for p in footprint.pads:
+        if p.net_id and p.net_name in want:
+            pads.setdefault(p.net_name, []).append(p)
+    ids = {p.net_id for ps in pads.values() for p in ps}
+    t_all = [t for t in tracks if t.get('net_id') in ids] + [
+        {'start': (s.start_x, s.start_y), 'end': (s.end_x, s.end_y),
+         'layer': s.layer, 'net_id': s.net_id}
+        for s in pcb_data.segments if s.net_id in ids]
+    v_all = [v for v in vias if v.get('net_id') in ids] + [
+        {'x': v.x, 'y': v.y, 'size': v.size, 'net_id': v.net_id}
+        for v in pcb_data.vias if v.net_id in ids]
+    out: List[str] = []
+    for n in names:
+        if n in out:
+            continue
+        ps = pads.get(n)
+        if not ps or not all(ball_has_copper(p, v_all, t_all, track_width) for p in ps):
+            out.append(n)
+    return out
+
 def manage_vias(
     routes: List[FanoutRoute],
     pcb_data: 'PCBData',
@@ -2299,6 +2337,21 @@ def _underpad_shrink_rescue(footprint, pcb_data, grid, layers, up_kw,
     return tracks, vias_to_add, failed_nets
 
 
+def ball_surface_layer(pad, footprint=None):
+    """The concrete copper layer a ball's surface escape is drawn on, or None.
+
+    A wildcard is no layer: `'*.Cu'` also ends in `.Cu`, and a track written
+    on it is a file KiCad refuses to load -- the #652 surface rescue ran over
+    open_weather_station U8's grid of through-hole thermal pads and wrote 17
+    GND tracks on "*.Cu". A through-hole ball has copper on every layer, so
+    its surface track runs on the part's own mount layer."""
+    layers = list(getattr(pad, 'layers', None) or ())
+    lay = next((l for l in layers if l.endswith('.Cu') and not l.startswith('*')), None)
+    if lay is None and '*.Cu' in layers:
+        lay = getattr(footprint, 'layer', None) or 'F.Cu'
+    return lay
+
+
 def _surface_gap_escape(footprint, pcb_data, tracks, vias_to_add,
                         failed_nets, track_width, clearance, exit_margin):
     """Vialess surface escape for terminally dropped balls (#652 directive 1).
@@ -2460,7 +2513,7 @@ def _surface_gap_escape(footprint, pcb_data, tracks, vias_to_add,
                  and not ball_has_copper(p, vias_to_add + _bv, tracks + _bt, track_width)]
         for p in fpads:
             done = False
-            lay = next((l for l in (p.layers or []) if l.endswith('.Cu')), None)
+            lay = ball_surface_layer(p, footprint)
             if lay is None:
                 continue
             bx, by = p.global_x, p.global_y
@@ -3843,11 +3896,16 @@ def _generate_bga_fanout_core(footprint: Footprint,
     obstacle_layer_map = build_layer_map(obstacle_cfg.layers)
     print(f"  Building pad-aware obstacle map ({len(fanned_net_ids)} fanned nets excluded)...")
     _prog("building obstacle map...")
-    obstacles = build_base_obstacle_map(
+    # Pad copper is measured exactly, not stamped (reroute.PadFreeMap): the
+    # stamps carry the track half-width twice (once in the stamp, once as
+    # this extra clearance) and cut back escapes that clear a pad.
+    from bga_fanout.reroute import PadFreeMap
+    obstacles = PadFreeMap(build_base_obstacle_map(
         pcb_data, obstacle_cfg,
         nets_to_route=list(fanned_net_ids),
         extra_clearance=track_width / 2,
-    )
+        stamp_pads=False,
+    ), pcb_data, set(fanned_net_ids), obstacle_cfg)
 
     # Foreign-component pads on copper layers. These supplement the shared map:
     # a foreign pad that shares a net with a BGA ball is dropped from the map
@@ -3859,6 +3917,21 @@ def _generate_bga_fanout_core(footprint: Footprint,
     foreign_pads = [
         p for fp in pcb_data.footprints.values() if fp.reference != bga_ref
         for p in fp.pads
+        if p.drill > 0 or any(l in copper_layer_set for l in (p.layers or []))
+    ]
+    # The BGA's OWN balls are pads too. The channel geometry keeps a stub off
+    # every ball, but the reroute helpers build theirs freely: a jogged or
+    # alternate-channel stub runs at 45 degrees from its ball to a channel up
+    # to 1.5 pitches away, straight across the diagonal neighbour (daisho U1:
+    # a V1P2 stub through the centre of NC ball N8, shipped and graded as a
+    # pad-segment short). Every RAW-SHORT check therefore reads them -- the
+    # collision resolver's candidates, the pad-aware trigger and its repairs.
+    # The per-route checks skip pads on the route's own net, so a stub still
+    # starts on its own ball. The clearance-margin escape trim keeps the
+    # foreign list: on a fine pitch a channel track sits within clearance of
+    # its own package's balls by design, which is not a short.
+    short_pads = foreign_pads + [
+        p for p in footprint.pads
         if p.drill > 0 or any(l in copper_layer_set for l in (p.layers or []))
     ]
 
@@ -4073,7 +4146,7 @@ def _generate_bga_fanout_core(footprint: Footprint,
             net_id_to_name = {r.net_id: r.pad.net_name for r in routes if r.pad.net_name}
             reassigned, failed_nets = resolve_collisions(routes, tracks, layers, track_width, clearance, diff_pair_gap,
                                             existing_tracks, grid, channels, exit_margin, net_id_to_name, no_inner_top_layer,
-                                            obstacles, obstacle_cfg, obstacle_layer_map, foreign_pads)
+                                            obstacles, obstacle_cfg, obstacle_layer_map, short_pads)
 
             if failed_nets:
                 print(f"\n  ERROR: Failed to route {len(failed_nets)} net(s):")
@@ -4128,17 +4201,15 @@ def _generate_bga_fanout_core(footprint: Footprint,
         # (#253) are dropped: without the via their inner-layer copper is
         # disconnected decoration. Remove their tracks and report the nets as
         # failed so the main router picks them up from the bare ball.
-        # #508 finding 6 coherence: the net's OTHER balls' routes are dropped
-        # WITH their tracks (the old code removed tracks net-wide but left
-        # the sibling routes in `routes` -- still counted escaped, shipping
-        # via-in-pad balls with no track).
+        # #508 finding 6: THOSE routes, tracks and all. The blocked via is one
+        # ball's; the net's other balls keep their own vias and escapes (this
+        # used to drop every route of the net, a whole rail for one ball).
         if via_blocked_routes:
             from bga_fanout.reroute import _remove_route_tracks
-            blocked_net_ids = {r.net_id for r in via_blocked_routes}
-            for r in routes:
-                if r.net_id in blocked_net_ids:
-                    _remove_route_tracks(tracks, r)
-            routes = [r for r in routes if r.net_id not in blocked_net_ids]
+            for r in via_blocked_routes:
+                _remove_route_tracks(tracks, r)
+            _blk = {id(r) for r in via_blocked_routes}
+            routes = [r for r in routes if id(r) not in _blk]
             for r in via_blocked_routes:
                 name = r.pad.net_name or f"net{r.net_id}"
                 if name not in failed_nets:
@@ -4193,7 +4264,7 @@ def _generate_bga_fanout_core(footprint: Footprint,
     # machinery as collision resolution.
     failed_nets = list(failed_nets)
     n_bad = sum(1 for r in best_routes
-                if not route_clear_of_foreign_pads(r, foreign_pads, obstacle_layer_map))
+                if not route_clear_of_foreign_pads(r, short_pads, obstacle_layer_map))
     if n_bad > 0:
         print(f"  Pad-aware check: {n_bad} route(s) cross a foreign pad; repairing...")
         existing_tracks = convert_segments_to_tracks(pcb_data) if check_for_previous else []
@@ -4201,7 +4272,7 @@ def _generate_bga_fanout_core(footprint: Footprint,
         pad_repaired, pad_failed = repair_pad_crossings(
             best_routes, tracks, layers, track_width, clearance, diff_pair_gap,
             existing_tracks, grid, channels, exit_margin, net_id_to_name_all,
-            no_inner_top_layer, obstacles, obstacle_cfg, obstacle_layer_map, foreign_pads)
+            no_inner_top_layer, obstacles, obstacle_cfg, obstacle_layer_map, short_pads)
         if pad_repaired:
             print(f"  Pad-aware: repaired {pad_repaired} route(s)")
         if pad_failed:
@@ -4228,12 +4299,10 @@ def _generate_bga_fanout_core(footprint: Footprint,
             via_layers=layers)
         if _reblocked:
             from bga_fanout.reroute import _remove_route_tracks
-            _rb_net_ids = {r.net_id for r in _reblocked}
-            for r in best_routes:
-                if r.net_id in _rb_net_ids:
-                    _remove_route_tracks(tracks, r)
-            best_routes[:] = [r for r in best_routes
-                              if r.net_id not in _rb_net_ids]
+            for r in _reblocked:            # those routes only (#508 finding 6)
+                _remove_route_tracks(tracks, r)
+            _rb = {id(r) for r in _reblocked}
+            best_routes[:] = [r for r in best_routes if id(r) not in _rb]
             for r in _reblocked:
                 name = r.pad.net_name or f"net{r.net_id}"
                 if name not in failed_nets:
@@ -4246,17 +4315,34 @@ def _generate_bga_fanout_core(footprint: Footprint,
     # breakout-region passive within clearance. Trim the decorative jog and/or
     # shorten the escape (without pulling its free end inside the BGA zone) to
     # clear the pad; if even the minimum escape grazes, drop the ball and warn.
+    from bga_fanout.reroute import _remove_route_tracks
+
+    def _drop_escape(r):
+        """Take ONE ball's escape off the board: its route's tracks, its
+        via-in-pad (manage_vias puts it at the route's pad) and the route
+        (#508 finding 6). These drops used to go by NET, so one ball took
+        every escape of a multi-ball rail with it while the rail's routes
+        stayed in best_routes as escaped."""
+        _remove_route_tracks(tracks, r)
+        vias_to_add[:] = [v for v in vias_to_add
+                          if not (v['net_id'] == r.net_id
+                                  and abs(v['x'] - r.pad_pos[0]) < 1e-6
+                                  and abs(v['y'] - r.pad_pos[1]) < 1e-6)]
+        if r in best_routes:
+            best_routes.remove(r)
+
     esc_net_name = {r.net_id: r.pad.net_name for r in best_routes if r.pad.net_name}
+    _esc_routes: List = []
     n_escfix, esc_dropped = clear_escapes_of_foreign_pads(
         best_routes, tracks, grid, track_width, clearance,
-        foreign_pads, obstacle_layer_map, esc_net_name)
+        foreign_pads, obstacle_layer_map, esc_net_name,
+        dropped_routes=_esc_routes)
     if n_escfix:
         print(f"  Pad-clearance: cleared {n_escfix} escape(s) grazing a foreign "
               f"pad by jog-trim/shorten (issue #123)")
     if esc_dropped:
-        drop_ids = {nid for nid, nm in esc_net_name.items() if nm in esc_dropped}
-        tracks[:] = [t for t in tracks if t['net_id'] not in drop_ids]
-        vias_to_add[:] = [v for v in vias_to_add if v['net_id'] not in drop_ids]
+        for r in _esc_routes:
+            _drop_escape(r)
         for nm in esc_dropped:
             if nm not in failed_nets:
                 failed_nets.append(nm)
@@ -4276,7 +4362,7 @@ def _generate_bga_fanout_core(footprint: Footprint,
     from geometry_utils import point_to_segment_distance
     via_net_name = {r.net_id: r.pad.net_name for r in best_routes if r.pad.net_name}
     via_clear_tol = 0.02
-    via_drop_ids = set()
+    via_drop = []
     for via in vias_to_add:
         vr = via['size'] / 2
         for t in tracks:
@@ -4286,16 +4372,26 @@ def _generate_bga_fanout_core(footprint: Footprint,
                                           t['start'][0], t['start'][1],
                                           t['end'][0], t['end'][1])
             if d < vr + clearance + t['width'] / 2 - via_clear_tol:
-                via_drop_ids.add(via['net_id'])
+                via_drop.append(via)
                 break
-    if via_drop_ids:
-        tracks[:] = [t for t in tracks if t['net_id'] not in via_drop_ids]
-        vias_to_add[:] = [v for v in vias_to_add if v['net_id'] not in via_drop_ids]
-        for nid in via_drop_ids:
-            nm = via_net_name.get(nid)
+    if via_drop:
+        # Drop THAT ball's escape -- its via and its route's tracks -- and the
+        # route with it (#508 finding 6). This used to drop by NET: one ball's
+        # via took every escape of a multi-ball rail with it, while the rail's
+        # routes stayed in best_routes as escaped. A via sits at its route's
+        # pad (manage_vias), which is how it finds its route.
+        _dropped = {id(v) for v in via_drop}
+        for via in via_drop:
+            r = next((r for r in best_routes if r.net_id == via['net_id']
+                      and abs(r.pad_pos[0] - via['x']) < 1e-6
+                      and abs(r.pad_pos[1] - via['y']) < 1e-6), None)
+            if r is not None:
+                _drop_escape(r)
+            nm = via_net_name.get(via['net_id'])
             if nm and nm not in failed_nets:
                 failed_nets.append(nm)
-        print(f"  Via-clearance: dropped {len(via_drop_ids)} ball(s) whose via "
+        vias_to_add[:] = [v for v in vias_to_add if id(v) not in _dropped]
+        print(f"  Via-clearance: dropped {len(via_drop)} ball(s) whose via "
               f"would short a foreign track (issue #123); retry with smaller "
               f"--via-size / --track-width / --clearance")
 
@@ -5053,6 +5149,16 @@ def generate_bga_fanout(footprint: Footprint,
     _st962, _rec962 = via_protection_stamps(vias_to_add, [], pcb_data)
     apply_stamps_in_memory(_st962)
     print_via_protection_record(_rec962, "BGA fanout")
+    # What both fronts report (the CLI's failed / unescaped_nets, the GUI
+    # tab's failed list) is the nets still unescaped, not every route the
+    # passes gave up: those per-route lists drove the retries above and stay
+    # theirs.
+    if failed_nets:
+        from list_nets import fab_floors as _ffl
+        _ncu = len(pcb_data.board_info.copper_layers or []) or 2
+        failed_nets = unserved_nets(
+            footprint, pcb_data, failed_nets, tracks, vias_to_add,
+            max(track_width, _ffl(_ncu)['track_width']))
     if failed_nets and not _fired[0]:
         try:
             _nb = dropped_ball_neighbourhood(
@@ -5207,6 +5313,10 @@ def main():
 
     print(f"Parsing {args.pcb}...")
     pcb_data = parse_kicad_pcb(args.pcb)
+    # the copper this board ARRIVED with: the graze audit below counts only
+    # what this step laid (the engine appends its own copper to pcb_data)
+    from check_drc import copper_keys
+    input_copper = copper_keys(pcb_data)
 
     # Auto-detect BGA component if not specified
     if args.component is None:
@@ -5325,7 +5435,11 @@ def main():
                        if t.get('net_id') is not None
                        and t['net_id'] not in _drop_ids}
     unescaped = sorted(set(_failed_nets))
-    escaped = len(escaped_net_ids)
+    # a net with a bare ball is unescaped, not also escaped: requested counts
+    # each net once
+    _un = set(unescaped)
+    escaped = len(escaped_net_ids - {nid for nid, net in pcb_data.nets.items()
+                                     if net.name in _un})
     # The CLI never cancels (#621: no --deadline, no other CLI cancel source),
     # so LAST_CANCEL_SKIPPED is empty here by construction and every ball was
     # concluded one way or the other. The partial-ledger arithmetic lives in the
@@ -5343,36 +5457,15 @@ def main():
     # detect sub-clearance grazes the escape left behind even when every ball
     # escaped (failed==0): via-over-track / via-over-pad (#130). The planner uses
     # this to retry the fanout with a smaller via / thinner track toward the fab
-    # floor. Subprocess + best-effort: a DRC hiccup must never fail the fanout.
+    # floor, so only the rows THIS step's copper takes part in count
+    # (check_drc.fanout_drc_grazes). Best-effort: a DRC hiccup must never fail
+    # the fanout.
     drc_grazes = {}
     out_path = getattr(args, 'output', None)
     if out_path:
         try:
-            import io as _io, contextlib as _cl
-            from check_drc import run_drc as _run_drc
-            with _cl.redirect_stdout(_io.StringIO()):  # keep JSON_SUMMARY output clean
-                # check_sizes=False: drc_grazes grades clearance grazes at
-                # --clearance (#130); the issue #176 fab-width floor is a separate
-                # concern and would change this 'total's meaning.
-                _viols = _run_drc(out_path, clearance=args.clearance,
-                                  quiet=True, max_print=0, check_sizes=False)
-            # #962: via-in-paste rows (and their accepted protected/inherited
-            # twins) are a fab-protection finding, not a clearance graze; a
-            # fanout's own stamped via-in-pad would otherwise inflate `total`.
-            # #995: an accepted footprint-own-copper contact is not a graze
-            # either -- published by check_drc, counted by nobody.
-            _viols = [_v for _v in _viols
-                      if _v.get('type') not in ('via-in-paste', 'footprint-own-copper')]
-            _by = {}
-            for _v in _viols:
-                _by[_v['type']] = _by.get(_v['type'], 0) + 1
-            drc_grazes = {
-                'pad_via': _by.get('pad-via', 0),
-                'via_segment': _by.get('via-segment', 0),
-                'pad_segment': _by.get('pad-segment', 0),
-                'segment_segment': _by.get('segment-segment', 0),
-                'total': len(_viols),
-            }
+            from check_drc import fanout_drc_grazes
+            drc_grazes = fanout_drc_grazes(out_path, args.clearance, input_copper)
         except Exception as _e:
             drc_grazes = {'error': str(_e)}
 
@@ -5435,8 +5528,9 @@ def main():
         'clearance': args.clearance,
         'track_width': args.track_width,
         'layers': list(args.layers) if args.layers else None,
-        # grazes graded at --clearance; 'total' counts ALL DRC violations on the
-        # output, the via_*/pad_* keys are the fanout-relevant #130 classes.
+        # grazes graded at --clearance, scoped to the copper this step laid
+        # ('scope'): 'total' is every such row, the via_*/pad_* keys are the
+        # fanout-relevant #130 classes.
         'drc_grazes': drc_grazes,
         # Smallest copper clearance any step actually routed at; downstream steps
         # and check_drc grade the board at this floor.

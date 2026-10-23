@@ -58,7 +58,7 @@ TRACK_PROXIMITY_COST = 0.0
 
 # Distance parameters
 STUB_PROXIMITY_RADIUS = 2.0  # mm
-NECKDOWN_LENGTH = 2.5  # mm of narrow track from the pad on neck-down routes (issue #72)
+NECKDOWN_LENGTH = 2.5  # mm pad-entry zone of a neck-down route (issue #72): pad-capped width where it fits (#1318)
 NECKDOWN_TAPER_LENGTH = 0.5  # mm narrow->wide width taper (0 = abrupt)
 # Under --escalation off, the most routed path a wide (power / impedance) net
 # may run below its requested width on one edge or one via-to-pad tap: the
@@ -246,7 +246,16 @@ BGA_DIFF_PAIR_GAP = 0.1  # mm
 
 # QFN Fanout defaults
 QFN_TRACK_WIDTH = 0.1  # mm
+# The QFN clearance when NEITHER --clearance NOR the board names one (#1328): a
+# board with no project, or a Default class left unset. An omitted --clearance
+# otherwise takes the board's Default net class (qfn_fanout.resolve_qfn_clearance),
+# and the GUI QFN panel's Clearance spin shows this until its override is ticked.
 QFN_CLEARANCE = 0.1  # mm
+# #1328: the step a QFN stub escalates its clearance down by when it cannot
+# escape at the run clearance (qfn_fanout.qfn_clearance_ladder). Small, so the
+# clearance recorded for an escalated stub is within one step of what its copper
+# actually needs.
+QFN_ESCALATION_STEP = 0.005  # mm
 QFN_EXTENSION = 0.05  # mm - extension past pad edge before bend (0.1 -> 0.05: s2 rescan, -25 verdict on 65 QFN boards -- shorter stubs leave routing room)
 
 # Differential Pair defaults

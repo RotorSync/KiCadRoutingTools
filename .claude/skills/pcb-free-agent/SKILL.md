@@ -76,8 +76,10 @@ serves those nets from the fill.
   any of them, because a limit read off the board would bless its pose. Run
   `python3 -X utf8 py_tools/board_context.py <board> --json -o <ctx.json>`
   and read `emc_roles.roles`: each converter, crystal, oscillator and ESD
-  array its pin functions name, every leg measured pad edge to pad edge in
-  `emc_roles.roles[].proximity[].legs`, and a ready row in
+  array its pin functions name, and each discrete ESD/TVS diode at the one
+  connector its line reaches (`esd diode`), every leg measured pad edge to pad edge in
+  `emc_roles.roles[].proximity[].legs` (on a pile its `gap_mm` is null: a
+  staging pose measures nothing, #1353), and a ready row in
   `emc_roles.roles[].proximity[].row` with `max_mm` left null. Ask the user
   for the limits -- crystal to its load pins, input or bulk cap to the
   regulator's VIN and PGND, inductor to SW, ESD array to its connector --
@@ -216,7 +218,10 @@ Read `--help` before assuming a flag does not exist. Two runs declared
   Run 39 found StickHub's U1 at 270 instead of the pile's 0 by hand: seed
   crossings 222 to 182, first-route blocking 31-37 to 16-19.
 - **Rotation and pin order.** A `CROSSED` pin-order pair in `board_context`
-  costs a via per net at every rotation. After rotating an IC, re-seat its
+  costs a via per net at every rotation. On a PILE the sheet withholds every
+  pose-derived claim (pin-order verdicts, leg distances, mating edges, cap
+  elections) unless the parts it reads are locked, and says so at the top
+  and under `pile` in the JSON (#1353); read those sections after seeding. After rotating an IC, re-seat its
   caps: one rotation left a decap at 9.57 mm while crossings and hpwl both
   improved.
 - **`place_pose` refuses a pad stack, but "legal" is still not
@@ -305,6 +310,9 @@ Read `--help` before assuming a flag does not exist. Two runs declared
     face, or `check_reachability --pad` says CAGED: placement. Re-place,
     strip, re-route. A finer grid alone never widens a gap: grid
     0.05 → 0.0125 cost 40 min and left the same three nets unrouted.
+    Its verdict grades the PLACEMENT, with the routed copper set aside
+    (#1347); when its `routed` line says ROUTED COPPER cages the pad, that
+    is congestion: rip up and reroute, do not re-place.
 - **`route.py`'s cleanup removes what `check_weird` calls removable** (#1063).
   Both grade by one predicate, so a plain `route.py` output carries no
   `removable-segment` or `redundant-cycle` finding on the nets that run
@@ -315,7 +323,9 @@ Read `--help` before assuming a flag does not exist. Two runs declared
   disturbed (#1069: the `JSON_REGRADE` line, merged into `JSON_SUMMARY_MIN`
   and `--json-out`), so reconciliation laps no longer hide broken nets. It
   does not grade the rest of the board, and it uses the router's fill model
-  rather than KiCad's refill. Count the board's open nets with
+  rather than KiCad's refill -- except for a pour net whose oracle links are
+  still open after the reconciliation, which it grades on KiCad's exact fill
+  (#1339, `regrade.exact_open`). Count the board's open nets with
   `check_connected` or `board_score`.
 - **`route.py` finishes the planes; a repair step does not (#562, #1112).**
   Pour first (`route_planes.py`), then route with the plane nets inside
@@ -374,7 +384,8 @@ Read `--help` before assuming a flag does not exist. Two runs declared
    - **Hard cap:** 10 hours of wall clock, unless the user sets another.
 4. **An "impossible" claim needs its measurement.** "I tried A–F" is not a
    measurement: 9 of 14 such claims were later refuted. Quote
-   `check_reachability` (PASSABLE is a router problem, CAGED is geometry) or
+   `check_reachability` (PASSABLE is a router problem, CAGED is geometry;
+   routed copper is set aside for the verdict and reported on its own) or
    the log block, not only its first refusal line.
 5. **One verifier, at most 3 calls.** When you believe you have your best
    board, spawn ONE fresh subagent (not a fork) with

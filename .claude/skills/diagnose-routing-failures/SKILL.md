@@ -29,6 +29,9 @@ Key fields:
   and the pre-rip copper could not be fully put back).
 - `stacked_copper`: same-net duplicate copper KiCad's DRC will never flag. Not a
   routing failure, but if present, say so — it is invisible to every other check.
+  It is censused before the plane finalize; route.py's end-of-run dedup (#162)
+  then removes exact same-span copies, so read `check_weird` on the output for
+  what shipped.
 - `failed_multipoint`: nets with unconnected pads, including pad coordinates
 - `blockers`: per still-failed net, the run's LAST frontier blocking analysis
   (#409): `{net, stage, blocked_by: [{net, blocked_count, unique_cells,
@@ -120,7 +123,8 @@ Work through the failure modes most-targeted-first. Do not jump straight to glob
 | Failed nets have source and target stubs on conflicting layers; rip-up histories show repeated mutual ripping | Same-layer crossing conflicts | `--mps-layer-swap`, or revisit `--layer-costs` |
 | "Re-route FAILED: no path found" for ripped nets | Search space exhausted | NOT a budget problem: the router self-budgets (#529, default on — auto-extends to 1e7 iterations while progressing), so do not suggest raising `--max-iterations`. A "dynamic iterations (#529): search extended to N" line followed by failure means genuine progress ran out — escalate capacity: `--max-ripup`, clearance/track toward fab floor, or layers. (`KICAD_DYNAMIC_ITERATIONS=0` restores legacy static caps for A/B only) |
 | Many multipoint pads failed on the same fine-pitch component | Grid too coarse for the pad geometry | `--grid-step 0.05`, and check `--track-width`/`--clearance` against the pad pitch |
-| Failures cluster on one part's pads or escape face; `py_tools/check_reachability.py <board> --pad REF.PAD` says CAGED; or `boxed_in[].geometry` is already at the board/fab floor | Placement-shaped: geometry, not the router | Stop retrying: no router flag fixes it. Hand the board back to `/pcb-free-agent full` (or `place`) to re-place, then re-route |
+| Failures cluster on one part's pads or escape face; `py_tools/check_reachability.py <board> --pad REF.PAD` says CAGED (its verdict grades the placement, with the board's routed copper set aside); or `boxed_in[].geometry` is already at the board/fab floor | Placement-shaped: geometry, not the router | Stop retrying: no router flag fixes it. Hand the board back to `/pcb-free-agent full` (or `place`) to re-place, then re-route |
+| `check_reachability` says PASSABLE, and its `routed` line says ROUTED COPPER cages the pad (#1347) | Congestion: the copper already laid walls the pad in | A routing finding, NOT a placement one: rip up and reroute the nets named at that throat (`--rip-existing-nets`), or reorder; do not re-place |
 | Failures spread across the board, blockers vary | Genuine capacity problem | Escalate in order: reduce `--clearance`/`--track-width` toward fab minimums → add routing layers. Do NOT raise `--max-ripup` past ~5 (measured worse: deep rip chains strand their victims) |
 
 ## Step 4: Output the Retry Command
