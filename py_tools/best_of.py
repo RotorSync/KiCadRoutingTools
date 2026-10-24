@@ -121,7 +121,8 @@ DEFAULT_VARIANTS = ["default", "track=0.15", "via_cost=150",
                     "layer_costs=1.0,1.0", "via_cost=2000",
                     "grid_step=0.05", "via_cost=2000+ordering=original",
                     "grid_step=0.05+clearance=0.15+track=0.15",
-                    "via_cost=500+direction_preference_cost=100"]
+                    "via_cost=500+direction_preference_cost=100",
+                    "fanout"]
 
 
 def _parse_variant(text):
@@ -236,6 +237,56 @@ def _sibling_exts():
     return SIBLING_EXTS
 
 
+def _fanout_chain(board, workdir, timeout):
+    """Run bga_fanout -> place_fanout_clearance on `board`.
+
+    Returns the path of the fanned-out board, or None when the board has no
+    BGA or the chain failed.
+
+    WHY THIS IS AN ARM AND NOT A STEP. Round 203 measured the chain on the
+    five BGA boards: glasgow_revC 3->1 blocking (better), and ulx3s 5->6,
+    haasoscope 16->28, orangecrab 67->72, routed_output 6->7 (worse). The
+    fanout is a LAYOUT decision made before the router sees the board, so it
+    commits to an escape the router would have chosen differently. No static
+    property predicts which way it goes -- glasgow (4 layers, 121 balls, 3
+    blocking) helps while ulx3s (4 layers, 389 balls, 5 blocking) hurts, and
+    the fanout's own escape rate does not separate them either (68% vs 52%).
+    So it is routed as an ARM and the search keeps it only where it wins.
+
+    The clearance step is NOT optional: bga_fanout deliberately excludes
+    movable 2-pad passives (C*/R*/FB*) from its foreign-pad obstacle set,
+    assuming place_fanout_clearance will move them off the vias afterwards.
+    Run the fanout alone and that assumption is false -- glasgow ships 33
+    DRC (22 pad-segment, 11 pad-via), every one of them on a back-side
+    decoupling cap. The clearance step resolves all 13 grazes and takes DRC
+    to 0.
+    """
+    fan = os.path.join(workdir, "fan.kicad_pcb")
+    try:
+        r = subprocess.run(
+            [sys.executable, os.path.join(ROOT, "py_router", "bga_fanout.py"),
+             board, "--output", fan],
+            capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode != 0 or not os.path.isfile(fan):
+        return None
+    # place_fanout_clearance writes <stem>_capcleared.kicad_pcb beside its
+    # input and takes no --output.
+    try:
+        r = subprocess.run(
+            [sys.executable,
+             os.path.join(ROOT, "py_router", "place_fanout_clearance.py"),
+             fan],
+            capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return None
+    cleared = os.path.join(workdir, "fan_capcleared.kicad_pcb")
+    if r.returncode != 0 or not os.path.isfile(cleared):
+        return None
+    return cleared
+
+
 def _route(board, flags, out_path, timeout):
     # route.py reads the .kicad_pro BESIDE ITS OUTPUT as the board's design
     # rules (route.py:9341-9349 carries the input's siblings to the output
@@ -291,10 +342,23 @@ def main(argv=None):
     results = []
     try:
         for i, variant in enumerate(args.variants):
-            flags = _parse_variant(variant)
+            # "fanout" is not a route.py flag: it means "run the BGA fanout
+            # chain first, then route the fanned-out board with no flags".
+            # See _fanout_chain for why it is an arm and not a step.
+            src = args.board
+            if variant == "fanout":
+                flags = []
+                src = _fanout_chain(args.board, tmp, args.timeout)
+                if src is None:
+                    print(f"[{i+1}/{len(args.variants)}] {variant}: "
+                          f"no BGA or fanout chain failed, skipped")
+                    results.append((None, variant, "", "no fanout"))
+                    continue
+            else:
+                flags = _parse_variant(variant)
             out = os.path.join(tmp, f"v{i}.kicad_pcb")
             print(f"[{i+1}/{len(args.variants)}] {variant} ...", flush=True)
-            ok, why = _route(args.board, flags, out, args.timeout)
+            ok, why = _route(src, flags, out, args.timeout)
             if not ok:
                 print(f"    {variant}: route failed ({why})")
                 results.append((None, variant, out, why))
