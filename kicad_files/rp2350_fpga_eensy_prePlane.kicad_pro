@@ -1,0 +1,14 @@
+{
+  "board": {},
+  "net_settings": {
+    "classes": [
+      {
+        "name": "Default",
+        "clearance": 0.1,
+        "track_width": 0.1,
+        "via_diameter": 0.3,
+        "via_drill": 0.15
+      }
+    ]
+  }
+}
