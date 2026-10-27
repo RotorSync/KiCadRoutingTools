@@ -954,6 +954,101 @@ def same_net_pad_seal_hint(pcb_data, config, net_id, net_name=None,
     return _ret('')
 
 
+def snpc_seal_probe(pad, net_id, pcb_data, config, obstacles, reach_mm=None):
+    """Is THIS pad's last legal via site closed by `--same-net-pad-clearance`
+    alone? True/False, for ONE pad.
+
+    The same A/B `same_net_pad_seal_hint` runs over a whole net, narrowed to
+    the pad the rescue is working on and answering a yes/no instead of a
+    sentence. `_place_shrunk_via_in_pad` asks it after the off-pad rungs come
+    back empty: a True answer means the in-pad site is the only one there is,
+    so the flag's preference must yield to it rather than turn a via-in-pad
+    into an unrouted net.
+
+    The map is REFCOUNTED and the removal/re-add is balanced in a `finally`,
+    so a probe never changes what the route searches. Any failure answers
+    False -- a probe that cannot tell must not license an in-pad via.
+    """
+    snpc = getattr(config, 'same_net_pad_clearance', -1.0)
+    if obstacles is None or pcb_data is None or not net_id or snpc is None or snpc <= 0:
+        return False
+    if pad is None or getattr(pad, 'drill', 0):
+        return False
+    try:
+        from obstacle_map import same_net_pad_via_keepout_cells, GridCoord
+        import numpy as _np
+        import env_knobs
+    except Exception:
+        return False
+    reach = (max(0.0, env_knobs.ESCAPE_STUB_RADIUS) if reach_mm is None
+             else max(0.0, reach_mm))
+    coord = GridCoord(config.grid_step)
+    rung = int(getattr(config, 'via_rung', 0) or 0)
+    if rung:
+        try:
+            if not obstacles.rung_len(rung):
+                rung = 0
+        except Exception:
+            rung = 0
+
+    def _free_site():
+        pgx, pgy = coord.to_grid(pad.global_x, pad.global_y)
+        span = int(round((max(pad.size_x, pad.size_y) / 2 + reach)
+                         / config.grid_step))
+        for gx in range(pgx - span, pgx + span + 1):
+            for gy in range(pgy - span, pgy + span + 1):
+                try:
+                    blocked = obstacles.is_via_blocked_rung(gx, gy, rung)
+                except Exception:
+                    blocked = obstacles.is_via_blocked(gx, gy)
+                if not blocked:
+                    return True
+        return False
+
+    try:
+        cells = same_net_pad_via_keepout_cells(pcb_data, net_id, config,
+                                               pads=[pad])
+        try:
+            from obstacle_map import paste_keepout_apertures
+            _reach_ap = max(pad.size_x, pad.size_y) / 2 + reach + config.via_size
+            _aps = [ap for ap in paste_keepout_apertures(pcb_data, net_id)
+                    if ap.bounds[0] - _reach_ap <= pad.global_x <= ap.bounds[2] + _reach_ap
+                    and ap.bounds[1] - _reach_ap <= pad.global_y <= ap.bounds[3] + _reach_ap]
+            if _aps:
+                _ac = same_net_pad_via_keepout_cells(pcb_data, net_id, config,
+                                                     pads=[], apertures=_aps)
+                if len(_ac):
+                    cells = (_np.concatenate([cells, _ac]) if len(cells) else _ac)
+        except Exception:
+            pass
+    except Exception:
+        return False
+    if not len(cells):
+        return False
+    if _free_site():
+        return False               # a legal site exists: the flag is innocent
+    arr = _np.asarray(cells, dtype=_np.int32)
+    _removed = False
+    try:
+        if rung:
+            obstacles.remove_blocked_vias_rung_batch(rung, arr)
+        else:
+            obstacles.remove_blocked_vias_batch(arr)
+        _removed = True
+        return _free_site()
+    except Exception:
+        return False
+    finally:
+        if _removed:
+            try:
+                if rung:
+                    obstacles.add_blocked_vias_rung_batch(rung, arr)
+                else:
+                    obstacles.add_blocked_vias_batch(arr)
+            except Exception:
+                pass
+
+
 def static_boxin_hint(result, config, pcb_data=None, *, return_verdict=False):
     """One-line hint when a route died immediately with nothing rippable.
 

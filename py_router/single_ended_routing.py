@@ -2945,9 +2945,16 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     # route there is not a layer-access problem a via-in-pad would fix.
     if pad_obj is None or getattr(pad_obj, 'drill', 0):
         return None
-    # #581: an active (> 0) same-net pad via clearance forbids the IN-PAD arm;
-    # the off-pad escape-stub arm below is the compliant rescue.
-    _allow_in_pad = getattr(config, 'same_net_pad_clearance', -1.0) <= 0
+    # #581: an active (> 0) same-net pad via clearance PREFERS the off-pad
+    # escape-stub arm below -- it is tried first, so a pad with room beside it
+    # gets a via there. The in-pad arm is kept as the LAST rung rather than
+    # deleted: a 0402 resistor-network pad (0.50 x 0.40mm) has no room for a
+    # 0.5mm via beside it, and forbidding the in-pad arm outright left 14 nets
+    # unrouted on tigard. "Keep vias out of pads where it can easily" is a
+    # preference, not a prohibition -- the flag's job is to spend the easy
+    # sites off-pad, not to refuse the hard ones.
+    _prefer_off_pad = getattr(config, 'same_net_pad_clearance', -1.0) > 0
+    _allow_in_pad = True
     _escape_radius = max(0.0, env_knobs.ESCAPE_STUB_RADIUS)
     if not _allow_in_pad and _escape_radius <= 0:
         # #907 filed this as "no fallback by design". There IS a fallback --
@@ -3038,8 +3045,9 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
     # Rung order: in-pad (radius 0, unless #581 forbids it), then the off-pad
     # escape stub (PR #535) at KICAD_ESCAPE_STUB_RADIUS. The off-pad rung runs
     # the SAME fab ladder -- a tighter pocket may only fit the smaller via.
-    _radii = ([0.0] if _allow_in_pad else []) + \
-             ([_escape_radius] if _escape_radius > 0 else [])
+    # Order: off-pad first when the flag asks for it, in-pad last.
+    _radii = ([_escape_radius] if _escape_radius > 0 else []) + \
+             ([0.0] if _allow_in_pad else [])
     tap_res = None
     _used_radius = 0.0
     for _radius in _radii:
@@ -3077,6 +3085,42 @@ def _place_shrunk_via_in_pad_impl(pad_obj, obstacles, config, pcb_data, net_id,
                 break
         if tap_res is not None and tap_res.success and tap_res.via is not None:
             break
+    # "Keep vias out of pads where it can EASILY": when the off-pad rungs found
+    # nothing, ask whether this flag's own keep-out is what sealed the pad. If
+    # it is, the in-pad site is the only one there is, and refusing it turns a
+    # via-in-pad into an unrouted net -- measured on tigard, where 14 nets went
+    # unrouted on 0402 resistor-network pads (0.50 x 0.40mm) that have no room
+    # for a 0.5mm via beside them. The probe is the same one the #907 seal
+    # diagnosis uses: lift this flag's cells, ask if a site appears, put them
+    # back. Only a pad the flag ALONE seals falls through; one sealed by real
+    # copper keeps its honest failure.
+    if (_prefer_off_pad and _escape_radius > 0
+            and (tap_res is None or not tap_res.success
+                 or tap_res.via is None)):
+        try:
+            from routing_diagnostics import snpc_seal_probe
+            _sealed = snpc_seal_probe(pad_obj, net_id, pcb_data, config,
+                                      obstacles, reach_mm=_escape_radius)
+        except Exception:  # noqa: BLE001 -- a probe must never break a route
+            _sealed = False
+        if _sealed:
+            # The tap builds its OWN obstacle map from the config it is given,
+            # so the flag has to be lifted there too -- probing the route's map
+            # and then handing the tap a config that still carries the keep-out
+            # asks the same sealed question twice and gets the same no.
+            _inpad_cfg = replace(config, same_net_pad_clearance=-1.0)
+            for vd, dr in via_pairs:
+                tap_res = tap_pad_with_escalation(
+                    pad_obj, pad_layer, net_id, pcb_data,
+                    replace(_inpad_cfg, via_size=vd, via_drill=dr,
+                            board_edge_clearance=_edge_eff),
+                    max_search_radius=0.0, via_size=vd, via_drill=dr,
+                    extra_vias=inflight_vias, extra_segments=inflight_segments,
+                    try_default=False, fine_for_all=True,
+                    distant_trace_radius=0.0, disable_reuse=True)
+                if tap_res.success and tap_res.via is not None:
+                    _used_radius = 0.0
+                    break
     if tap_res is None or not tap_res.success or tap_res.via is None:
         # Don't memoise a failure caused (possibly) by TRANSIENT in-flight
         # copper: once that window closes the pad may be genuinely tappable.
