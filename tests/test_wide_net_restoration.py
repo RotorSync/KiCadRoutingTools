@@ -29,7 +29,7 @@ from pcb_modification import (
     restore_wide_net_widths,
     neck_wide_segments_grazing_pads,
 )
-from check_drc import check_pad_segment_overlap
+from check_drc import check_pad_segment_overlap, check_segment_overlap
 from net_rescue import _escalation_ladder
 
 RUN_ALL_FAST_OK = True
@@ -122,11 +122,13 @@ def test_adjacent_wide_nets_do_not_collide():
                           power_net_widths={1: 0.5, 2: 0.5})
     wl = [{'new_segments': [s1, s2]}]
     restore_wide_net_widths(wl, pcb, None, clearance=0.2, config=cfg)
-    w1 = max(s.width for s in pcb.segments if s.net_id == 1)
-    w2 = max(s.width for s in pcb.segments if s.net_id == 2)
-    gap = 0.60 - w1 / 2.0 - w2 / 2.0
-    assert gap >= 0.20 - 1e-4, f"adjacent nets widened into each other! w1={w1} w2={w2} gap={gap:.3f}"
-    print(f"  PASS: adjacent wide nets keep clearance (w1={w1}, w2={w2}, gap={gap:.3f}mm)")
+    segs1 = [s for s in pcb.segments if s.net_id == 1]
+    segs2 = [s for s in pcb.segments if s.net_id == 2]
+    for sa in segs1:
+        for sb in segs2:
+            ovl, actual_gap = check_segment_overlap(sa, sb, 0.20, clearance_margin=0.0)[:2]
+            assert not ovl, f"adjacent nets collided! gap={actual_gap:.4f} sa={sa} sb={sb}"
+    print(f"  PASS: adjacent wide nets keep >= 0.20mm exact clearance (n1={len(segs1)}, n2={len(segs2)})")
 
 
 def test_locked_and_impedance_and_keepout_guards():
@@ -178,6 +180,56 @@ def test_escalation_ladder_preserves_power_width():
     print("  PASS: _escalation_ladder respects power_tap_neckdown")
 
 
+
+
+def test_centerline_microshift_recovers_full_width_one_sided_pinch():
+    # Straight 6mm power trunk on y=0 requesting 0.70mm width at 0.20mm clearance.
+    # Foreign parallel trace on y=+0.62 (w=0.20) -> at y=0, gap = 0.62 - 0.10 - 0.35 = 0.17 < 0.20
+    # (misses 0.70mm by just 30um on +y side while -y side is wide open!).
+    # R2-6 centerline micro-shift should shift downward by ~0.06mm and recover FULL 0.70mm!
+    p1 = _pad('U1', '1', 0.0, 0.0, 1)
+    p2 = _pad('U2', '1', 6.0, 0.0, 1)
+    s_pow = _seg(0.0, 0.0, 6.0, 0.0, 1, w=0.50)
+    s_obs = _seg(0.5, 0.62, 5.5, 0.62, 2, w=0.20)
+    pcb = _pcb([s_pow, s_obs], [p1, p2])
+    cfg = GridRouteConfig(track_width=0.2, clearance=0.2, layers=['F.Cu', 'B.Cu'],
+                          power_net_widths={1: 0.70})
+    wl = [{'new_segments': [s_pow, s_obs]}]
+    n, nets_n, _, _, st = restore_wide_net_widths(wl, pcb, None, clearance=0.2, config=cfg)
+    assert n == 1 and nets_n == 1
+    full_len = sum(math.hypot(x.end_x - x.start_x, x.end_y - x.start_y)
+                   for x in pcb.segments if x.net_id == 1 and x.width >= 0.69)
+    assert full_len >= 5.5, f"expected >= 5.5mm recovered at full 0.70mm via micro-shift, got {full_len:.2f}"
+    # Verify exact endpoints preserved and 0 DRC against s_obs
+    pow_segs = [x for x in pcb.segments if x.net_id == 1]
+    for ps in pow_segs:
+        ovl, gap = check_segment_overlap(ps, s_obs, 0.20, clearance_margin=0.0)[:2]
+        assert not ovl, f"shifted power segment violated clearance (gap={gap:.4f}): {ps}"
+    print(f"  PASS: centerline micro-shift recovered {full_len:.2f}/6.00mm at full 0.70mm (0 DRC)")
+
+
+def test_finer_005mm_steps_in_two_sided_corridor():
+    # Two-sided pinch: obstacles at y=+0.62 and y=-0.62 (both w=0.20).
+    # Max clear width centered at y=0 with 0.20 clearance + 0.01 safety is ~0.63mm.
+    # Neither side can shift; finer 0.05mm ladder should pick 0.60mm (not 0.45mm!).
+    p1 = _pad('U1', '1', 0.0, 0.0, 1)
+    p2 = _pad('U2', '1', 6.0, 0.0, 1)
+    s_pow = _seg(0.0, 0.0, 6.0, 0.0, 1, w=0.20)
+    s_top = _seg(0.0, 0.62, 6.0, 0.62, 2, w=0.20)
+    s_bot = _seg(0.0, -0.62, 6.0, -0.62, 3, w=0.20)
+    pcb = _pcb([s_pow, s_top, s_bot], [p1, p2])
+    cfg = GridRouteConfig(track_width=0.2, clearance=0.2, layers=['F.Cu', 'B.Cu'],
+                          power_net_widths={1: 0.70})
+    wl = [{'new_segments': [s_pow, s_top, s_bot]}]
+    restore_wide_net_widths(wl, pcb, None, clearance=0.2, config=cfg)
+    max_w = max(x.width for x in pcb.segments if x.net_id == 1)
+    assert max_w >= 0.60 - 1e-4, f"expected >= 0.60mm from 0.05mm ladder, got {max_w}"
+    for ps in [x for x in pcb.segments if x.net_id == 1]:
+        assert not check_segment_overlap(ps, s_top, 0.20, clearance_margin=0.0)[0]
+        assert not check_segment_overlap(ps, s_bot, 0.20, clearance_margin=0.0)[0]
+    print(f"  PASS: finer 0.05mm ladder picked {max_w:.2f}mm in two-sided corridor (0 DRC)")
+
+
 def main():
     test_whole_segment_widening()
     test_piecewise_widening_around_pinch()
@@ -185,6 +237,8 @@ def main():
     test_locked_and_impedance_and_keepout_guards()
     test_neck_wide_segments_splits_long_segment_locally()
     test_escalation_ladder_preserves_power_width()
+    test_centerline_microshift_recovers_full_width_one_sided_pinch()
+    test_finer_005mm_steps_in_two_sided_corridor()
     print("ALL PASS")
     return 0
 

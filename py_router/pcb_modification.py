@@ -6840,19 +6840,79 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
 
     _SAFETY_MARGIN = 0.01  # +0.005mm per side against DRC quantization noise
 
+    from check_drc import segments_cross as _rw_segs_cross
+
     def _width_ladder(cur_w, target_w):
+        # Finer 0.05mm stepped rungs (R2-6) so a 0.64mm corridor gets 0.60-0.65mm
+        # instead of falling all the way to a coarse midpoint.
         ladder = [round(target_w, 4)]
         span = target_w - cur_w
-        if span >= 0.20:
-            # One clean intermediate step on wide power trunks (avoids 4-level
-            # staircasing on fine-pitch 0.15->0.30 signal nets).
-            mid = round(cur_w + 0.5 * span, 2)
-            if cur_w + 0.03 < mid < target_w - 0.03 and mid not in ladder:
-                ladder.append(mid)
+        if span >= 0.08:
+            step = 0.05
+            w = round(target_w - step, 4)
+            while w > cur_w + 0.025:
+                w_r = round(w, 2)
+                if cur_w + 0.025 < w_r < target_w - 0.015 and w_r not in ladder:
+                    ladder.append(w_r)
+                w = round(w - step, 4)
         return ladder
 
     def _clears_w(x1, y1, x2, y2, layer, net_id, w):
         return clears(x1, y1, x2, y2, layer, net_id, w + _SAFETY_MARGIN)
+
+    _SHIFT_OFFSETS = (0.03, -0.03, 0.06, -0.06, 0.09, -0.09, 0.12, -0.12, 0.15, -0.15)
+
+    def _try_microshift_wide_run(x0, y0, x1, y1, layer, net_id, cur_w, target_w,
+                                 ladder, same_net_other_segs):
+        """When a wide chunk fails ``target_w`` on one side by <= 0.15mm, try
+        shifting its centerline orthogonally away from the tightest obstacle
+        with exact-clearance-gated 45-degree bevel transitions that preserve
+        both endpoints verbatim (R2-6). Returns replacement list or None."""
+        L = math.hypot(x1 - x0, y1 - y0)
+        if L < 0.45:
+            return None
+        ux, uy = (x1 - x0) / L, (y1 - y0) / L
+        nx, ny = -uy, ux
+        bevel_widths = list(ladder) + [round(cur_w, 4)]
+        for d in _SHIFT_OFFSETS:
+            ad = abs(d)
+            if L <= 2.0 * ad + 0.12:
+                continue
+            p1x, p1y = x0 + ad * ux + d * nx, y0 + ad * uy + d * ny
+            p2x, p2y = x1 - ad * ux + d * nx, y1 - ad * uy + d * ny
+            if not _clears_w(p1x, p1y, p2x, p2y, layer, net_id, target_w):
+                continue
+            # Pick widest clearing width >= cur_w for each 45-deg bevel
+            bw1 = None
+            for w_try in bevel_widths:
+                if _clears_w(x0, y0, p1x, p1y, layer, net_id, w_try):
+                    bw1 = w_try
+                    break
+            if bw1 is None:
+                continue
+            bw2 = None
+            for w_try in bevel_widths:
+                if _clears_w(p2x, p2y, x1, y1, layer, net_id, w_try):
+                    bw2 = w_try
+                    break
+            if bw2 is None:
+                continue
+            cand = [
+                Segment(start_x=x0, start_y=y0, end_x=p1x, end_y=p1y,
+                        width=bw1, layer=layer, net_id=net_id),
+                Segment(start_x=p1x, start_y=p1y, end_x=p2x, end_y=p2y,
+                        width=target_w, layer=layer, net_id=net_id),
+                Segment(start_x=p2x, start_y=p2y, end_x=x1, end_y=y1,
+                        width=bw2, layer=layer, net_id=net_id),
+            ]
+            # Guard against crossing another segment of the same net on this layer
+            if same_net_other_segs and any(
+                _rw_segs_cross(cs, osg)[0]
+                for cs in cand for osg in same_net_other_segs
+            ):
+                continue
+            return cand
+        return None
 
     segs_widened = 0
     nets_widened = 0
@@ -6891,8 +6951,30 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                 net_changed = True
                 continue
 
-            # Piecewise widening along 0.5mm chunks
+            # Fast path 2 (R2-6): try orthogonal centerline micro-shift (<= 0.15mm)
+            # to fit FULL target_w on a straight trunk pinched on only one side!
             ladder = _width_ladder(cur_w, target_w)
+            same_net_layer_others = [
+                osg for osg in pcb_data.segments
+                if osg is not seg and osg.net_id == net_id
+                and osg.layer == seg.layer and not getattr(osg, 'graphic', False)
+            ]
+            shifted_whole = _try_microshift_wide_run(
+                seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                seg.layer, net_id, cur_w, target_w, ladder, same_net_layer_others)
+            if shifted_whole is not None:
+                net_split_map[id(seg)] = (seg, shifted_whole)
+                segs_widened += 1
+                for ns in shifted_whole:
+                    nl = math.hypot(ns.end_x - ns.start_x, ns.end_y - ns.start_y)
+                    if ns.width > cur_w + 0.01:
+                        widened_mm += nl
+                        if ns.width >= target_w - 0.01:
+                            full_mm += nl
+                net_changed = True
+                continue
+
+            # Piecewise widening along 0.5mm chunks
             n_pcs = max(1, int(math.ceil(L / piece_mm)))
             if n_pcs == 1:
                 # Short segment: try intermediate stepped widths whole
@@ -6937,27 +7019,47 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                     if pc_widths[k] > pc_widths[k - 1] + 1e-6 and pc_widths[k] > pc_widths[k + 1] + 1e-6:
                         pc_widths[k] = max(pc_widths[k - 1], pc_widths[k + 1])
 
-            if not any(w > cur_w + 0.01 for w in pc_widths):
-                continue
-
-            # Merge consecutive equal-width runs
+            # Merge consecutive equal-width runs, upgrading any still-narrow run
+            # via orthogonal centerline micro-shift when pinched on only one side (R2-6).
             merged = []
+            any_improved = False
             i = 0
             while i < n_pcs:
                 j = i
                 while j < n_pcs and abs(pc_widths[j] - pc_widths[i]) < 1e-6:
                     j += 1
                 run_w = pc_widths[i]
-                run_seg = Segment(start_x=pts[i][0], start_y=pts[i][1],
-                                  end_x=pts[j][0], end_y=pts[j][1],
-                                  width=run_w, layer=seg.layer, net_id=net_id)
-                merged.append(run_seg)
-                run_len = math.hypot(pts[j][0] - pts[i][0], pts[j][1] - pts[i][1])
-                if run_w > cur_w + 0.01:
-                    widened_mm += run_len
-                    if run_w >= target_w - 0.01:
-                        full_mm += run_len
+                rx0, ry0 = pts[i]
+                rx1, ry1 = pts[j]
+                run_len = math.hypot(rx1 - rx0, ry1 - ry0)
+                shifted_run = None
+                if run_w < target_w - 0.01 and run_len >= 0.45:
+                    shifted_run = _try_microshift_wide_run(
+                        rx0, ry0, rx1, ry1, seg.layer, net_id,
+                        run_w, target_w, ladder, same_net_layer_others)
+                if shifted_run is not None:
+                    merged.extend(shifted_run)
+                    any_improved = True
+                    for ns in shifted_run:
+                        nl = math.hypot(ns.end_x - ns.start_x, ns.end_y - ns.start_y)
+                        if ns.width > cur_w + 0.01:
+                            widened_mm += nl
+                            if ns.width >= target_w - 0.01:
+                                full_mm += nl
+                else:
+                    run_seg = Segment(start_x=rx0, start_y=ry0,
+                                      end_x=rx1, end_y=ry1,
+                                      width=run_w, layer=seg.layer, net_id=net_id)
+                    merged.append(run_seg)
+                    if run_w > cur_w + 0.01:
+                        any_improved = True
+                        widened_mm += run_len
+                        if run_w >= target_w - 0.01:
+                            full_mm += run_len
                 i = j
+
+            if not any_improved:
+                continue
 
             if len(merged) == 1 and (id(seg) in routed_seg_ids or not results):
                 seg.width = merged[0].width
