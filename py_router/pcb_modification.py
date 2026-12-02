@@ -2423,17 +2423,21 @@ class StrictRemovalModel:
         if not g or not g.get('pad_ids'):
             return
         base = analyze_conn_excluding(g, ())
-        if base['num_components'] != 1 or base['disconnected_pads']:
-            return
         rp = check_net_connectivity(net_id, self.segs, self.vias, self.pads, [],
                                     return_graph=True, unflashed_hole_only=True)
         gp = rp.get('graph')
         if not gp:
             return
+        base_p = analyze_conn_excluding(gp, ())
+        if base_p['num_components'] != 1 or base_p['disconnected_pads']:
+            return
         self._g, self._gp = g, gp
         self._analyze = analyze_conn_excluding
+        self._base_strict_comps = base['num_components']
+        self._base_strict_disc = frozenset(base['disconnected_pads'])
         self._base_copper = base.get('num_copper_components', 1)
-        self._base_phys_disc = len(analyze_conn_excluding(gp, ())['disconnected_pads'])
+        self._base_phys_comps = base_p['num_components']
+        self._base_phys_disc = len(base_p['disconnected_pads'])
 
         # --- via grading: check_weird.via_support_parts, the checker's model --
         dropp = set(droppable_via_ids or ())
@@ -2661,12 +2665,14 @@ class StrictRemovalModel:
             return False, prev_E, prev_D
         D = prev_D | frozenset(worse) | frozenset(unit_vias)
         t = self._analyze(self._g, E, D)
-        if t['num_components'] != 1 or t['disconnected_pads']:
+        if (t['num_components'] > self._base_strict_comps
+                or (set(t['disconnected_pads']) - self._base_strict_disc)):
             return False, prev_E, prev_D
         if t.get('num_copper_components', 1) > self._base_copper:
             return False, prev_E, prev_D
         tp = self._analyze(self._gp, E, D)
-        if len(tp['disconnected_pads']) > self._base_phys_disc:
+        if (tp['num_components'] > self._base_phys_comps
+                or len(tp['disconnected_pads']) > self._base_phys_disc):
             return False, prev_E, prev_D
         if not self._dangle_ok(E, D, prev_E, prev_D):
             return False, prev_E, prev_D
@@ -3028,7 +3034,8 @@ def collapse_strict_redundant(results, pcb_data: PCBData, scope_net_ids=None,
             via_owner.add(id(v))
     protect = set(protect_segment_ids or ())
 
-    zoned = {z.net_id for z in (getattr(pcb_data, 'zones', []) or [])}
+    from kicad_parser import pour_zones
+    zoned = {z.net_id for z in pour_zones(getattr(pcb_data, 'zones', None))}
     copper_layers = (getattr(getattr(pcb_data, 'board_info', None),
                              'copper_layers', None) or ['F.Cu', 'B.Cu'])
 
@@ -3584,23 +3591,33 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
 
 def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
                       fgrid, fcell: float, fmax_rad: float, clearance: float,
-                      protected_ids=None):
+                      protected_ids=None, droppable_via_ids=None,
+                      allow_split: bool = True,
+                      added_out: Optional[List[Segment]] = None,
+                      dropped_vias_out: Optional[List[Via]] = None,
+                      web_floor: float = 0.0):
     """Reduce one net's routed copper to a spanning tree (forest if split).
 
     Builds a spanning tree by union-find over the segments, so every segment that
     would close a cycle (endpoints already connected) is REDUNDANT and removed,
     while every structural (bridge) segment is kept -- connectivity is preserved
-    exactly. Nodes are keyed by (x, y, layer); vias and through-hole pads join the
-    layer-nodes at their location (a via/TH pad connects all copper there), so
-    cross-layer connectivity is modelled and inter-layer loops are found.
+    exactly. Nodes are keyed by (x, y, layer); vias and plated through-hole pads
+    join layer-nodes at their location, and SMD pads join same-layer ports on
+    their copper, so both inter-layer and same-pad loops are found.
+
+    Segments with interior T-junctions are split virtually in Kruskal so a
+    segment A--T--B whose A--T half closes a loop can drop A--T while keeping
+    T--B. A removal that frees a droppable via is allowed when the net remains
+    connected without both the segment and the freed via(s).
 
     Segments are processed non-grazing-and-short first, so a segment that grazes
     foreign copper (within ``clearance``) is the one left as the redundant cycle
-    edge and dropped (removing a graze that sits on a loop, e.g. the RAM_A9 short,
-    for free). Returns (kept, removed)."""
-    if len(net_segs) < 3:
+    edge and dropped. Returns (kept, removed)."""
+    if len(net_segs) < 2:
         return net_segs, []
     from connectivity import COINCIDENCE_TOL
+    from kicad_parser import pad_is_plated_through
+    from check_drc import point_to_pad_distance
     tol = COINCIDENCE_TOL  # THE endpoint coincidence tolerance (#320)
 
     def grazes(s):
@@ -3628,9 +3645,7 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
     # --- Phase 1: cluster segment endpoints into NODES (real connectivity) ---
     # Each segment contributes two "ports" (its endpoints). Ports coincide (same
     # node) when they match on the same layer, OR are bridged across layers by a
-    # via / through-hole pad (joined by its copper size, like KiCad). This mirrors
-    # check_net_connectivity so the via-pad-to-trace touch that exact-match misses
-    # is captured -- without it the net looks split and loops are missed.
+    # via / plated through-hole pad, OR lie on the same SMD pad on a shared layer.
     ports = []  # (x, y, layer, seg_index, end 0/1)
     for i, s in enumerate(net_segs):
         ports.append((s.start_x, s.start_y, s.layer, i, 0))
@@ -3662,8 +3677,8 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
         else:
             _first_in_cluster[r] = a
 
-    # Vias and through-hole pads bridge layers: union all ports within the
-    # connector's copper reach (size/4, >= tol), regardless of layer.
+    # Vias and plated through-hole pads bridge layers; SMD pads bridge ports on
+    # their own copper layer(s).
     def join_near(cx, cy, reach):
         near = [i for i in range(n) if math.hypot(ports[i][0] - cx, ports[i][1] - cy) < reach]
         for j in near[1:]:
@@ -3672,18 +3687,40 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
     for v in (net_vias or []):
         join_near(v.x, v.y, max(getattr(v, 'size', 0.6) / 4.0, tol))
     for pad in (net_pads or []):
-        if getattr(pad, 'drill', 0) and pad.drill > 0:
+        if getattr(pad, 'pad_type', '') == 'np_thru_hole':
+            continue
+        gx = getattr(pad, 'global_x', 0.0)
+        gy = getattr(pad, 'global_y', 0.0)
+        if pad_is_plated_through(pad):
             reach = max(max(pad.size_x, pad.size_y) / 4.0, tol)
-            join_near(getattr(pad, 'global_x', 0.0), getattr(pad, 'global_y', 0.0), reach)
+            near = [
+                i for i in range(n)
+                if (math.hypot(ports[i][0] - gx, ports[i][1] - gy) < reach
+                    or point_to_pad_distance(ports[i][0], ports[i][1], pad) <= tol)
+            ]
+            for j in near[1:]:
+                punion(near[0], j)
+        else:
+            pl = list(getattr(pad, 'layers', None) or ())
+            if not pl:
+                continue
+            wildcard = any('*' in L for L in pl)
+            by_layer = {}
+            for i in range(n):
+                L = ports[i][2]
+                if not wildcard and L not in pl:
+                    continue
+                if point_to_pad_distance(ports[i][0], ports[i][1], pad) <= tol:
+                    by_layer.setdefault(L, []).append(i)
+            for idxs in by_layer.values():
+                for j in idxs[1:]:
+                    punion(idxs[0], j)
 
     # --- Phase 2: T-junction-aware spanning tree; redundant segments removed ---
     # A segment "touches" its two endpoint clusters AND any cluster that lies on
-    # its INTERIOR (a T-junction). A segment running collinear on top of another
-    # lands on the other's interior, so overlapping copper is caught the same way.
-    # Keeping a segment connects every node it touches; a segment all of whose
-    # touched nodes are already connected adds no connectivity -- it is a loop /
-    # overlap and is removed. Processed non-grazing-and-short first so a grazing or
-    # overlapping segment is the redundant one dropped.
+    # its INTERIOR (a T-junction). Non-protected segments with interior T-junctions
+    # are decomposed into sub-edges along the segment for Kruskal so a loop on
+    # one half (A--T) can be dropped while the load-bearing half (T--B) stays.
     from collections import defaultdict
     from check_connected import point_on_segment, points_match
 
@@ -3695,19 +3732,55 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
         rep_layers[r].add(ports[i][2])
     rep_items = list(reps.items())
 
-    touched = []
+    # Build Kruskal edges: either whole segment (no splits / protected) or
+    # consecutive sub-pieces along interior T-junctions.
+    # Each edge: (seg_idx, piece_idx, node_u, node_v, seg_obj, is_split_piece)
+    seg_pieces = {}  # seg_idx -> list of (node_u, node_v, seg_obj)
+    edges = []
     for i, s in enumerate(net_segs):
         ra, rb = pfind(2 * i), pfind(2 * i + 1)
-        nodes = {ra, rb}
-        if ra != rb:
+        is_prot = bool(protected_ids and id(s) in protected_ids) or _locked(s)
+        dx = s.end_x - s.start_x
+        dy = s.end_y - s.start_y
+        l2 = dx * dx + dy * dy
+        interior = []
+        if ra != rb and l2 > 1e-9:
             for r, (cx, cy) in rep_items:
                 if r == ra or r == rb or s.layer not in rep_layers[r]:
                     continue
                 if point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, tol) \
                    and not points_match(cx, cy, s.start_x, s.start_y, tol) \
                    and not points_match(cx, cy, s.end_x, s.end_y, tol):
-                    nodes.add(r)
-        touched.append(nodes)
+                    t = ((cx - s.start_x) * dx + (cy - s.start_y) * dy) / l2
+                    if 0.0 < t < 1.0:
+                        interior.append((t, r, cx, cy))
+        if interior and allow_split and not is_prot:
+            interior.sort(key=lambda it: it[0])
+            chain_pts = [(0.0, ra, s.start_x, s.start_y)]
+            for t, r, cx, cy in interior:
+                prev = chain_pts[-1]
+                if math.hypot(cx - prev[2], cy - prev[3]) <= tol:
+                    continue
+                if math.hypot(cx - s.end_x, cy - s.end_y) <= tol:
+                    continue
+                chain_pts.append((t, r, cx, cy))
+            chain_pts.append((1.0, rb, s.end_x, s.end_y))
+            if len(chain_pts) > 2:
+                pcs = []
+                for pi in range(len(chain_pts) - 1):
+                    _, ru, ux, uy = chain_pts[pi]
+                    _, rv, vx, vy = chain_pts[pi + 1]
+                    pseg = Segment(start_x=ux, start_y=uy, end_x=vx, end_y=vy,
+                                   width=s.width, layer=s.layer, net_id=s.net_id)
+                    pcs.append((ru, rv, pseg))
+                    edges.append((i, pi, ru, rv, pseg, True))
+                seg_pieces[i] = pcs
+                continue
+        # Whole segment (may still touch interior clusters if protected/no-split)
+        nodes = {ra, rb}
+        for _, r, _, _ in interior:
+            nodes.add(r)
+        edges.append((i, -1, nodes, None, s, False))
 
     cpar = {r: r for r in reps}
 
@@ -3717,36 +3790,69 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
             x = cpar[x]
         return x
 
-    order = sorted(range(len(net_segs)),
-                   key=lambda i: (grazes(net_segs[i]),
-                                  math.hypot(net_segs[i].end_x - net_segs[i].start_x,
-                                             net_segs[i].end_y - net_segs[i].start_y)))
-    kept, removed = [], []
-    for i in order:
-        roots = {cfind(r) for r in touched[i]}
-        if len(roots) <= 1:
-            removed.append(net_segs[i])  # adds no new connectivity -> redundant loop/overlap
-        else:
-            base = next(iter(touched[i]))
-            for r in touched[i]:
-                ra, rb = cfind(base), cfind(r)
-                if ra != rb:
-                    cpar[ra] = rb
-            kept.append(net_segs[i])
+    def _edge_key(e):
+        seg_i, _pi, _u, _v, seg_obj, _is_sp = e
+        s = net_segs[seg_i]
+        is_prot = bool(protected_ids and id(s) in protected_ids) or _locked(s)
+        return (not is_prot, grazes(seg_obj),
+                math.hypot(seg_obj.end_x - seg_obj.start_x,
+                           seg_obj.end_y - seg_obj.start_y))
 
-    if not removed:
-        return kept, []
-    # Validate each PROPOSED removal against the authoritative connectivity oracle.
-    # The clustering above can over-merge (its tolerances differ from
-    # check_connected's), so a proposed-redundant segment may actually be
-    # load-bearing; checking each removal guarantees we never split the net. Drop
-    # grazing, then longer, candidates first.
+    order = sorted(range(len(edges)), key=lambda ei: _edge_key(edges[ei]))
+    kept_whole = []
+    removed_whole = []
+    piece_kept = defaultdict(list)
+    piece_removed = defaultdict(list)
+    for ei in order:
+        seg_i, pi, u, v, seg_obj, is_sp = edges[ei]
+        if is_sp:
+            ru, rv = cfind(u), cfind(v)
+            if ru == rv:
+                piece_removed[seg_i].append(seg_obj)
+            else:
+                cpar[ru] = rv
+                piece_kept[seg_i].append(seg_obj)
+        else:
+            nodes = u
+            roots = {cfind(r) for r in nodes}
+            if len(roots) <= 1:
+                removed_whole.append(net_segs[seg_i])
+            else:
+                base_r = next(iter(nodes))
+                for r in nodes:
+                    ra, rb = cfind(base_r), cfind(r)
+                    if ra != rb:
+                        cpar[ra] = rb
+                kept_whole.append(net_segs[seg_i])
+
+    # Assemble candidate actions: ('remove', orig_seg) or ('split', orig_seg, kept_pcs, dropped_pcs)
+    actions = []
+    for s in removed_whole:
+        actions.append(('remove', s, [], [s]))
+    for seg_i, pcs in seg_pieces.items():
+        s = net_segs[seg_i]
+        rem_pcs = piece_removed.get(seg_i, [])
+        kp_pcs = piece_kept.get(seg_i, [])
+        if not rem_pcs:
+            continue  # all pieces kept -> keep original segment intact (no fragmentation)
+        if not kp_pcs:
+            actions.append(('remove', s, [], [s]))
+        else:
+            actions.append(('split', s, kp_pcs, rem_pcs))
+
+    if not actions:
+        return list(net_segs), []
+
+    # Validate each PROPOSED removal/split against the authoritative connectivity oracle.
     from check_connected import check_net_connectivity
-    base = check_net_connectivity(net_id, net_segs, net_vias, net_pads)
+    base = check_net_connectivity(net_id, net_segs, net_vias, net_pads,
+                                  unflashed_hole_only=True)
     if base.get('connected') is False:
         return net_segs, []
     base_comps = base.get('num_components') or 1
     base_disc = len(base.get('disconnected_pads') or [])
+    base_soft = _soft_joint_pairs(net_segs, net_vias, net_pads)
+
     # Pad coverage points, mirroring sweep_dead_ends' via-support model exactly.
     pad_cover = []
     for p in (net_pads or []):
@@ -3755,46 +3861,171 @@ def _prune_net_cycles(net_id: int, net_segs: List[Segment], net_vias, net_pads,
         ps = max(getattr(p, 'size_x', 0.5), getattr(p, 'size_y', 0.5))
         pad_cover.append((px, py, ps))
 
-    def supported_vias(seglist):
+    def supported_vias(seglist, active_via_idxs):
         # A via survives sweep_dead_ends only if a kept same-net segment endpoint
         # lands within 0.05mm of it, or a pad covers it (see sweep_dead_ends).
         out = set()
-        for i, v in enumerate(net_vias or []):
+        for idx in active_via_idxs:
+            v = net_vias[idx]
             if any(math.hypot(v.x - sg.start_x, v.y - sg.start_y) < 0.05 or
                    math.hypot(v.x - sg.end_x, v.y - sg.end_y) < 0.05 for sg in seglist) \
                or any(math.hypot(v.x - cx, v.y - cy) < cs / 2 + 0.05
                       for cx, cy, cs in pad_cover):
-                out.add(i)
+                out.add(idx)
         return out
 
+    def _can_drop_via(idx):
+        v = net_vias[idx]
+        if _locked(v):
+            return False
+        if droppable_via_ids is None:
+            return False
+        return id(v) in droppable_via_ids
+
+    def _creates_narrow_pad_joint(cur_segs, trial_segs, dropped_pcs):
+        if web_floor <= 0.0 or not net_pads or not dropped_pcs:
+            return False
+        from types import SimpleNamespace
+        from routing_utils import _to_pad_frame
+        e = web_floor / 2.0
+        # Build degree map on trial_segs to find terminal endpoints
+        t_deg = defaultdict(int)
+        for ts in trial_segs:
+            if getattr(ts, 'graphic', False):
+                continue
+            t_deg[_rk_node(ts.layer, ts.start_x, ts.start_y)] += 1
+            t_deg[_rk_node(ts.layer, ts.end_x, ts.end_y)] += 1
+        cur_view = None
+        trial_view = None
+        checked = set()
+        for ts in trial_segs:
+            if getattr(ts, 'graphic', False):
+                continue
+            r = (ts.width or 0.0) / 2.0
+            if r < e - 1e-9:
+                continue
+            for (ex, ey, nx, ny) in (
+                (ts.start_x, ts.start_y, ts.end_x, ts.end_y),
+                (ts.end_x, ts.end_y, ts.start_x, ts.start_y),
+            ):
+                nk = _rk_node(ts.layer, ex, ey)
+                if t_deg[nk] != 1 or nk in checked:
+                    continue
+                if not any(
+                    dp.layer == ts.layer
+                    and point_to_segment_distance(
+                        ex, ey, dp.start_x, dp.start_y, dp.end_x, dp.end_y)
+                    < TERMINAL_WEB_RADIUS
+                    for dp in dropped_pcs
+                ):
+                    continue
+                checked.add(nk)
+                target = None
+                for pad in net_pads:
+                    if getattr(pad, 'shape', None) not in ('rect', 'roundrect', 'oval', 'circle'):
+                        continue
+                    if not pad.size_x or not pad.size_y:
+                        continue
+                    if not (ts.layer in pad.layers or any('*' in L for L in pad.layers)):
+                        continue
+                    if point_to_pad_distance(ex, ey, pad) < r - 1e-6:
+                        target = pad
+                        break
+                if target is None:
+                    continue
+                elx, ely = _to_pad_frame(ex, ey, target)
+                nlx, nly = _to_pad_frame(nx, ny, target)
+                if _is_round_pad(target):
+                    is_neck, _ = circular_pad_web_shortfall(
+                        elx, ely, target.size_x / 2.0, r, e)
+                else:
+                    is_neck, _ = terminal_pad_web_shortfall(
+                        nlx, nly, elx, ely, target.size_x / 2.0, target.size_y / 2.0,
+                        r, e)
+                if not is_neck:
+                    continue
+                if trial_view is None:
+                    trial_view = SimpleNamespace(
+                        segments=trial_segs, pads_by_net={net_id: net_pads})
+                    cur_view = SimpleNamespace(
+                        segments=cur_segs, pads_by_net={net_id: net_pads})
+                if (terminal_web_neck_exact(trial_view, net_id, ts.layer, ex, ey, web_floor) is not False
+                        and terminal_web_neck_exact(cur_view, net_id, ts.layer, ex, ey, web_floor) is False):
+                    return True
+        return False
+
     cur = list(net_segs)
-    cur_supported = supported_vias(cur)
+    active_vias = set(range(len(net_vias or [])))
+    cur_supported = supported_vias(cur, active_vias)
     safe_removed = []
-    for s in sorted(removed, key=lambda s: (not grazes(s),
-                    -math.hypot(s.end_x - s.start_x, s.end_y - s.start_y))):
-        if protected_ids and id(s) in protected_ids:
-            continue  # read-only input copper: a loop through it stays closed
-        trial = [x for x in cur if x is not s]
-        t = check_net_connectivity(net_id, trial, net_vias, net_pads)
+    safe_added = []
+    safe_dropped_vias = []
+
+    def _action_sort_key(act):
+        _kind, _orig, _kp, dropped_pcs = act
+        any_g = any(grazes(p) for p in dropped_pcs)
+        drop_len = sum(math.hypot(p.end_x - p.start_x, p.end_y - p.start_y) for p in dropped_pcs)
+        return (not any_g, -drop_len)
+
+    for kind, s, kp_pcs, dropped_pcs in sorted(actions, key=_action_sort_key):
+        if _locked(s) or (protected_ids and id(s) in protected_ids):
+            continue  # read-only/locked copper: a loop through it stays closed
+        if kind == 'remove':
+            trial = [x for x in cur if x is not s]
+        else:
+            trial = [x for x in cur if x is not s] + list(kp_pcs)
+        trial_vias_list = [net_vias[idx] for idx in sorted(active_vias)]
+        t = check_net_connectivity(net_id, trial, trial_vias_list, net_pads,
+                                   unflashed_hole_only=True)
         if not (t.get('connected') and (t.get('num_components') or 1) <= base_comps
                 and len(t.get('disconnected_pads') or []) <= base_disc):
             continue
-        # Don't strip the last segment anchoring a via: check_net_connectivity
-        # credits via-copper overlap and reports "still connected", but
-        # sweep_dead_ends would then cull the now-unsupported via and disconnect
-        # the net (issue #209). Reject any removal that drops a via's support.
-        trial_supported = supported_vias(trial)
-        if trial_supported < cur_supported:
+        trial_supported = supported_vias(trial, active_vias)
+        lost_vias = cur_supported - trial_supported
+        new_active_vias = active_vias
+        if lost_vias:
+            # Allow freeing redundant droppable vias only if every lost via is
+            # droppable and removing them along with the segment preserves
+            # connectivity and creates no new soft joints.
+            if not all(_can_drop_via(vi) for vi in lost_vias):
+                continue
+            cand_active = active_vias - lost_vias
+            cand_vias_list = [net_vias[idx] for idx in sorted(cand_active)]
+            t2 = check_net_connectivity(net_id, trial, cand_vias_list, net_pads,
+                                        unflashed_hole_only=True)
+            if not (t2.get('connected') and (t2.get('num_components') or 1) <= base_comps
+                    and len(t2.get('disconnected_pads') or []) <= base_disc):
+                continue
+            if _soft_joint_pairs(trial, cand_vias_list, net_pads) - base_soft:
+                continue
+            new_active_vias = cand_active
+            trial_vias_list = cand_vias_list
+        else:
+            if _soft_joint_pairs(trial, trial_vias_list, net_pads) - base_soft:
+                continue
+        if _creates_narrow_pad_joint(cur, trial, dropped_pcs):
             continue
         cur = trial
-        cur_supported = trial_supported
+        active_vias = new_active_vias
+        cur_supported = supported_vias(cur, active_vias)
         safe_removed.append(s)
+        if kind == 'split':
+            safe_added.extend(kp_pcs)
+        for vi in sorted(lost_vias):
+            safe_dropped_vias.append(net_vias[vi])
+
+    if added_out is not None and safe_added:
+        added_out.extend(safe_added)
+    if dropped_vias_out is not None and safe_dropped_vias:
+        dropped_vias_out.extend(safe_dropped_vias)
     return cur, safe_removed
 
 
 def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
                            clearance: float = 0.1,
-                           keep_input_copper: bool = False) -> Tuple[int, int, List[Segment]]:
+                           keep_input_copper: bool = False,
+                           added_segments_out: Optional[List[Segment]] = None,
+                           dropped_vias_out: Optional[List[Via]] = None) -> Tuple[int, int, List[Segment]]:
     """Enforce the per-net TREE invariant: remove redundant cycle edges (the cycle
     analog of sweep_dead_ends).
 
@@ -3810,11 +4041,15 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
 
     Returns (segments_removed, nets_pruned, original_segments_to_remove)."""
     from collections import defaultdict
+    from kicad_parser import pour_zones
 
     routed_seg_ids = set()
+    routed_via_ids = set()
     for r in results:
         for s in r.get('new_segments') or []:
             routed_seg_ids.add(id(s))
+        for v in r.get('new_vias') or []:
+            routed_via_ids.add(id(v))
 
     # Foreign copper (other nets' pads + vias), built once for the grazing test.
     copper = set(getattr(pcb_data.board_info, 'copper_layers', None) or [])
@@ -3842,7 +4077,7 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
     for it in foreign:
         fgrid[(int(it[0] // _FCELL), int(it[1] // _FCELL))].append(it)
 
-    zoned_nets = {z.net_id for z in (getattr(pcb_data, 'zones', []) or [])}
+    zoned_nets = {z.net_id for z in pour_zones(getattr(pcb_data, 'zones', None))}
     segs_by_net = defaultdict(list)
     for s in pcb_data.segments:
         if scope_net_ids is None or s.net_id in scope_net_ids:
@@ -3852,8 +4087,18 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
 
     removed_routed_ids = set()
     original_to_remove = []
+    added_all: List[Segment] = []
+    dropped_vias_all: List[Via] = []
     nets_pruned = 0
     from check_connected import check_net_connectivity
+
+    # Only allow splitting when replacements have a write-back channel (results
+    # list or caller-provided added_segments_out), or for standalone in-memory
+    # callers without results (results is empty and keep_input_copper is False).
+    _has_write_target = any(r.get('new_segments') is not None for r in results)
+    _allow_split = bool(_has_write_target or added_segments_out is not None or not results)
+    from fix_kicad_drc_settings import connection_width_floor
+    web_floor = connection_width_floor(pcb_data, shipped=True)
 
     vias_by_net = defaultdict(list)
     for v in pcb_data.vias:
@@ -3867,20 +4112,36 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
                        if _locked(s)   # #1261: locked copper never pruned
                        or (keep_input_copper and id(s) not in routed_seg_ids)}
                       or None)
+        if dropped_vias_out is not None and not keep_input_copper:
+            _droppable_vias = {id(v) for v in net_vias if not _locked(v)}
+        else:
+            _droppable_vias = {id(v) for v in net_vias
+                               if id(v) in routed_via_ids and not _locked(v)}
+        net_added: List[Segment] = []
+        net_dropped_vias: List[Via] = []
         kept, removed = _prune_net_cycles(net_id, net_segs, net_vias,
                                           net_pads, fgrid, _FCELL, fmax_rad, clearance,
-                                          protected_ids=_protected)
-        # #319: never break a "loop" whose alternate path is only a soft joint.
-        kept, removed = _restore_soft_joint_bridges(kept, removed, net_vias, net_pads)
+                                          protected_ids=_protected,
+                                          droppable_via_ids=_droppable_vias,
+                                          allow_split=_allow_split,
+                                          added_out=net_added,
+                                          dropped_vias_out=net_dropped_vias,
+                                          web_floor=web_floor)
         if not removed:
             continue
-        # Safety: the cycle model uses tolerance clustering which can imperfectly
-        # merge nodes -- so VERIFY with the authoritative connectivity check that
-        # the prune did not split the net or strand a pad; if it did, revert this
-        # net (drop nothing). The pass can then only ever remove truly-redundant
-        # copper.
-        before = check_net_connectivity(net_id, net_segs, net_vias, net_pads)
-        after = check_net_connectivity(net_id, kept, net_vias, net_pads)
+        if not net_added and not net_dropped_vias:
+            # #319: never break a "loop" whose alternate path is only a soft joint.
+            kept, removed = _restore_soft_joint_bridges(kept, removed, net_vias, net_pads)
+            if not removed:
+                continue
+        # Safety: verify with the authoritative connectivity check that the
+        # prune (including any freed vias) did not split the net or strand a pad.
+        dropped_v_ids = {id(v) for v in net_dropped_vias}
+        kept_vias = [v for v in net_vias if id(v) not in dropped_v_ids]
+        before = check_net_connectivity(net_id, net_segs, net_vias, net_pads,
+                                        unflashed_hole_only=True)
+        after = check_net_connectivity(net_id, kept, kept_vias, net_pads,
+                                       unflashed_hole_only=True)
         if (before.get('connected') and not after.get('connected')) or \
            len(after.get('disconnected_pads') or []) > len(before.get('disconnected_pads') or []) or \
            (after.get('num_components') or 1) > (before.get('num_components') or 1):
@@ -3891,16 +4152,34 @@ def prune_redundant_cycles(results, pcb_data: PCBData, scope_net_ids=None,
                 removed_routed_ids.add(id(s))
             else:
                 original_to_remove.append(s)
+        added_all.extend(net_added)
+        dropped_vias_all.extend(net_dropped_vias)
 
     if removed_routed_ids:
         for r in results:
             segs = r.get('new_segments')
             if segs:
                 r['new_segments'] = [s for s in segs if id(s) not in removed_routed_ids]
-    if removed_routed_ids or original_to_remove:
+    if added_all:
+        _target = next((r for r in results if r.get('new_segments') is not None), None)
+        if _target is not None:
+            _target.setdefault('new_segments', []).extend(added_all)
+        if added_segments_out is not None:
+            added_segments_out.extend(added_all)
+    dropped_via_ids_all = {id(v) for v in dropped_vias_all}
+    if dropped_via_ids_all:
+        for r in results:
+            vs = r.get('new_vias')
+            if vs:
+                r['new_vias'] = [v for v in vs if id(v) not in dropped_via_ids_all]
+        pcb_data.vias = [v for v in pcb_data.vias if id(v) not in dropped_via_ids_all]
+        if dropped_vias_out is not None:
+            dropped_vias_out.extend(dropped_vias_all)
+    if removed_routed_ids or original_to_remove or added_all:
         orig_ids = {id(s) for s in original_to_remove}
         pcb_data.segments = [s for s in pcb_data.segments
                              if id(s) not in removed_routed_ids and id(s) not in orig_ids]
+        pcb_data.segments.extend(added_all)
 
     return len(removed_routed_ids) + len(original_to_remove), nets_pruned, original_to_remove
 

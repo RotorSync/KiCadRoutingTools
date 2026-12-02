@@ -729,7 +729,8 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
     import copy as _copy
     from collections import Counter
     from improvement_gate import copper_signature, copper_item_key
-    from pcb_modification import collapse_strict_redundant
+    from pcb_modification import (collapse_strict_redundant,
+                                  prune_redundant_cycles)
     try:
         if return_results:
             rd = results_data or {}
@@ -760,15 +761,33 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
         names = set(scope_names) | changed
         scope = {nid for nid, nm in name_of.items() if nm in names}
         before_s, before_v = list(board.segments), list(board.vias)
+        before_s_ids = {id(s) for s in before_s}
         _stats = {}
+        _wl = [{'new_segments': list(owned_segs), 'new_vias': list(owned_vias)}]
         collapse_strict_redundant(
-            [{'new_segments': owned_segs, 'new_vias': owned_vias}], board,
-            scope, keep_input_copper=keep_input_copper, stats=_stats)
+            _wl, board, scope, keep_input_copper=keep_input_copper, stats=_stats)
+        # Re-run cycle pruning on the final shipped board (catches loops added
+        # after cleanup step 7 by beautify / close_soft_joints / oracle /
+        # finalize, and loops needing via-freeing or mid-segment T-splits).
+        _cy_nets_total = 0
+        for _ in range(3):
+            _cy_n, _cy_nets, _ = prune_redundant_cycles(
+                _wl, board, scope, keep_input_copper=keep_input_copper,
+                added_segments_out=[], dropped_vias_out=[])
+            if not _cy_n:
+                break
+            _cy_nets_total = max(_cy_nets_total, _cy_nets)
+        if _cy_nets_total:
+            collapse_strict_redundant(
+                _wl, board, scope, keep_input_copper=keep_input_copper,
+                stats=_stats)
+            _stats['nets'] = max(_stats.get('nets', 0), _cy_nets_total)
         kept_s = {id(s) for s in board.segments}
         kept_v = {id(v) for v in board.vias}
         removed = [s for s in before_s if id(s) not in kept_s]
+        added = [s for s in board.segments if id(s) not in before_s_ids]
         dropped = [v for v in before_v if id(v) not in kept_v]
-        if not (removed or dropped):
+        if not (removed or dropped or added):
             return 0, 0
         if return_results:
             # Back onto the applier's channels: this run's copper leaves the
@@ -789,11 +808,20 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
                 v for v in dropped if id(v) in in_ids)
             pcb_data.segments = [s for s in pcb_data.segments if id(s) not in gone]
             pcb_data.vias = [v for v in pcb_data.vias if id(v) not in gone]
+            if added:
+                _target = next((r for r in (rd.get('results') or [])
+                                if r.get('new_segments') is not None), None)
+                if _target is not None:
+                    _target.setdefault('new_segments', []).extend(added)
+                else:
+                    rd.setdefault('all_swap_segments', []).extend(added)
+                pcb_data.segments.extend(added)
             bump_copper_epoch(pcb_data)
         else:
             from kicad_parser import is_kicad_10 as _k10_1063
             from kicad_writer import (remove_segments_from_content as _rsc1063,
-                                      remove_vias_from_content as _rvc1063)
+                                      remove_vias_from_content as _rvc1063,
+                                      generate_segment_sexpr as _gss1063)
             with open(output_file, 'r', encoding='utf-8') as _f:
                 _c = _f.read()
             _map = name_of if _k10_1063(_c) else None
@@ -801,6 +829,16 @@ def _late_strict_collapse1063(pcb_data, output_file, return_results, results_dat
                 _c, _ = _rsc1063(_c, removed, net_id_to_name=_map)
             if dropped:
                 _c, _ = _rvc1063(_c, dropped, net_id_to_name=_map)
+            if added:
+                _ins = ''.join(
+                    '\n' + _gss1063((_s.start_x, _s.start_y),
+                                    (_s.end_x, _s.end_y),
+                                    _s.width, _s.layer, _s.net_id,
+                                    net_name=(_map.get(_s.net_id) if _map else None))
+                    for _s in added)
+                _pos = _c.rfind(')')
+                if _pos != -1:
+                    _c = _c[:_pos] + _ins + '\n' + _c[_pos:]
             with open(output_file, 'w', encoding='utf-8') as _f:
                 _f.write(_c)
         print(f"  Strict collapse (#1063, end of run): removed {len(removed)} "
