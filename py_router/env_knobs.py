@@ -165,6 +165,15 @@ def refresh() -> None:
     # post-rescue whole-net retry with track width + via size marching down
     # together toward the fab floor. =0 disables for A/B debugging.
     g['TERMINAL_ESCALATION'] = _s('KICAD_TERMINAL_ESCALATION', '1') != '0'
+    # Transactional blocker-rip rescue (R2-1): runs after terminal escalation
+    # ONLY when open/unrouted nets remain; transactionally rips 1-2 blocking
+    # foreign nets around a stranded pad, rescues the stranded net, and
+    # reroutes the ripped blocker(s), committing strictly iff all reconnect.
+    g['RESCUE_BLOCKER_RIP'] = _s('KICAD_RESCUE_BLOCKER_RIP', '1') != '0'
+    # Preventive unrouted-pad shadow guard in net rescue (R2-1): stamps a soft
+    # proximity cost beneath still-unrouted SMD pads of pending rescue nets so
+    # earlier rescued nets step aside instead of sealing neighbor pins.
+    g['RESCUE_PAD_SHADOW'] = _s('KICAD_RESCUE_PAD_SHADOW', '1') != '0'
     # PR #535's idea as a #189 escalation rung: when the in-pad unblock via
     # fails (or #581 forbids via-in-pad), search this radius (mm) around the
     # boxed pad for the first spot where a through-via is legal on every

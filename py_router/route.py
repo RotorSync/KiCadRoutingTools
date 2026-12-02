@@ -3879,6 +3879,17 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             state, _esc_scope, net_clearances=net_clearances,
             progress_callback=progress_callback, cancel_check=cancel_check)
 
+    # Transactional blocker-rip rescue (R2-1): runs ONLY when open/unrouted
+    # nets still remain after rescue + terminal escalation. Identifies 1-2
+    # rippable foreign nets sealing a stranded pad, transactionally rips them,
+    # rescues the stranded net, and rescue-reroutes every ripped blocker --
+    # committing strictly iff blocking nets drop and every blocker reconnects.
+    from net_rescue import rescue_with_blocker_rip
+    blocker_rip_rescue_summary = None if _ckpt_stop else \
+        rescue_with_blocker_rip(
+            state, _esc_scope, net_clearances=net_clearances,
+            progress_callback=progress_callback, cancel_check=cancel_check)
+
     # Main-pass pre-existing rips (0805): pull every RIPPED pre-existing net
     # into the stale-strip scope -- a rerouted victim's ORIGINAL input copper
     # must not ship next to its reroute (#220/#300 class) -- and report each
