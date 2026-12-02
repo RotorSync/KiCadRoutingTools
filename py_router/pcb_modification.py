@@ -6464,6 +6464,307 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
     return hops_total, vias_total, orig_segs_to_remove, orig_vias_to_remove, added_all, stats
 
 
+def simplify_micro_arcs(results, pcb_data: PCBData, scope_net_ids=None,
+                        clearance: float = 0.1,
+                        keep_input_copper: bool = False,
+                        net_clearances=None,
+                        board_edge_clearance: float = 0.0,
+                        config=None,
+                        skip_net_ids=None,
+                        max_seg_mm: float = 0.08):
+    """Exact-clearance-gated chord simplification for micro-segment chains (R2-5).
+
+    Passes like ``nudge_grazing_microshift`` and fine-grid rescue frequently emit
+    10-14 tiny 18-60 um staircase/arc segments curving around circular vias or
+    pads. This pass finds unpinned degree-2 same-layer, same-width polyline
+    chains containing micro-segments (length <= ``max_seg_mm``) and greedily
+    collapses sub-runs into minimal straight chords whenever each chord passes
+    the exact clearance checker (+0.005 mm/side safety guard) and introduces no
+    same-net self-crossing.
+
+    Returns (segments_removed, nets_modified, original_segments_to_remove,
+             added_segments).
+    """
+    from collections import defaultdict
+    from check_drc import segments_cross
+
+    clears = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=clearance, net_clearances=net_clearances,
+        board_edge_clearance=board_edge_clearance, config=config)
+
+    routed_seg_ids = set()
+    for r in (results or ()):
+        for s in r.get('new_segments') or []:
+            routed_seg_ids.add(id(s))
+
+    skip_set = set(skip_net_ids or ())
+    if config is not None:
+        skip_set |= set(getattr(config, 'net_layer_widths', None) or ())
+        skip_set |= set(getattr(config, 'coplanar_net_ids', None) or ())
+        skip_set |= set(getattr(config, 'diff_pair_net_ids', None) or ())
+
+    # Index segments by net
+    segs_by_net = defaultdict(list)
+    for s in pcb_data.segments:
+        if s.net_id == 0 or getattr(s, 'graphic', False):
+            continue
+        segs_by_net[s.net_id].append(s)
+
+    vias_by_net = defaultdict(list)
+    for v in pcb_data.vias:
+        if v.net_id != 0:
+            vias_by_net[v.net_id].append(v)
+
+    def _pt_key(x, y):
+        return (round(x, 4), round(y, 4))
+
+    _SAFETY = 0.01  # +0.005mm per side
+    total_removed = 0
+    nets_modified = 0
+    orig_to_remove: List[Segment] = []
+    added_all: List[Segment] = []
+    # Map id(orig_seg) -> replacement list (for routed segments in results)
+    seg_replacements = {}
+    removed_seg_ids = set()
+
+    for net_id in sorted(segs_by_net.keys()):
+        if scope_net_ids is not None and net_id not in scope_net_ids:
+            continue
+        if net_id in skip_set:
+            continue
+        net_segs = segs_by_net[net_id]
+        # Quick pre-check: does this net even have any micro-segment?
+        has_micro = any(
+            (not _locked(s))
+            and (not keep_input_copper or id(s) in routed_seg_ids)
+            and math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) <= max_seg_mm
+            for s in net_segs
+        )
+        if not has_micro:
+            continue
+
+        pads = pcb_data.pads_by_net.get(net_id, [])
+        vias = vias_by_net.get(net_id, [])
+
+        # Group by layer
+        by_layer = defaultdict(list)
+        for s in net_segs:
+            by_layer[s.layer].append(s)
+
+        net_changed = False
+        net_drop_ids = set()
+        net_new_segs = []
+        net_routed_map = {}
+
+        for layer, lsegs in by_layer.items():
+            # Build endpoint adjacency on this layer
+            adj = defaultdict(list)  # pt_key -> [(seg_idx, other_key)]
+            seg_keys = []
+            seg_lens = []
+            for idx, s in enumerate(lsegs):
+                ka = _pt_key(s.start_x, s.start_y)
+                kb = _pt_key(s.end_x, s.end_y)
+                seg_keys.append((ka, kb))
+                seg_lens.append(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y))
+                adj[ka].append((idx, kb))
+                adj[kb].append((idx, ka))
+
+            # Determine pinned vertices: pads, vias, degree != 2, width change, locked/immutable
+            pinned = set()
+            for pk, inc in adj.items():
+                if len(inc) != 2:
+                    pinned.add(pk)
+                    continue
+                s0 = lsegs[inc[0][0]]
+                s1 = lsegs[inc[1][0]]
+                if abs(s0.width - s1.width) > 1e-4:
+                    pinned.add(pk)
+                    continue
+                if _locked(s0) or _locked(s1):
+                    pinned.add(pk)
+                    continue
+                if keep_input_copper and (id(s0) not in routed_seg_ids or id(s1) not in routed_seg_ids):
+                    pinned.add(pk)
+                    continue
+                px, py = pk
+                # Pin any vertex near a pad or via of this net
+                if any(math.hypot(v.x - px, v.y - py) <= (v.size or 0.5) / 2.0 + 0.02 for v in vias):
+                    pinned.add(pk)
+                    continue
+                if any(
+                    (getattr(p, 'drill', 0) > 0 or layer in (p.layers or ()) or '*.Cu' in (p.layers or ()))
+                    and abs(p.global_x - px) <= max(p.size_x, p.size_y) / 2.0 + 0.02
+                    and abs(p.global_y - py) <= max(p.size_x, p.size_y) / 2.0 + 0.02
+                    for p in pads
+                ):
+                    pinned.add(pk)
+                    continue
+
+            # Extract maximal unpinned degree-2 chains of mutable segments
+            visited_seg = set()
+            chains = []  # each: (node_coords_list, seg_indices_list, width)
+
+            def _mutable_idx(i):
+                s = lsegs[i]
+                if _locked(s):
+                    return False
+                if keep_input_copper and id(s) not in routed_seg_ids:
+                    return False
+                return True
+
+            # Start from pinned vertices first to capture open chains cleanly
+            for pk in sorted(pinned):
+                for sidx, nxt in adj[pk]:
+                    if sidx in visited_seg or not _mutable_idx(sidx):
+                        continue
+                    nodes = [pk]
+                    s_list = []
+                    cur_s = sidx
+                    cur_v = pk
+                    w_chain = lsegs[sidx].width
+                    while True:
+                        visited_seg.add(cur_s)
+                        s_list.append(cur_s)
+                        ka, kb = seg_keys[cur_s]
+                        nxt_v = kb if cur_v == ka else ka
+                        nodes.append(nxt_v)
+                        if nxt_v in pinned:
+                            break
+                        inc = adj[nxt_v]
+                        other_s = inc[0][0] if inc[1][0] == cur_s else inc[1][0]
+                        if other_s in visited_seg or not _mutable_idx(other_s) or abs(lsegs[other_s].width - w_chain) > 1e-4:
+                            break
+                        cur_s = other_s
+                        cur_v = nxt_v
+                    if len(s_list) >= 2:
+                        chains.append((nodes, s_list, w_chain))
+
+            # Simplify each chain that contains at least one micro-segment
+            for nodes, s_list, w_chain in chains:
+                # Only operate on sub-runs that actually involve micro-segments (<= max_seg_mm)
+                if not any(seg_lens[i] <= max_seg_mm for i in s_list):
+                    continue
+
+                # Restrict simplification windows to contiguous micro-segment runs
+                # (extended by 1 neighbor segment on each side when short <= 0.35 mm)
+                # so long clean octolinear runs aren't needlessly turned non-octolinear.
+                m = len(s_list)
+                # Mark segments eligible for micro-arc simplification
+                elig = [seg_lens[i] <= max_seg_mm for i in s_list]
+                # Expand by 1 adjacent short bend segment (<= 0.25mm) on each side
+                # so transition micro-chords like 0.015 + 0.18 + 0.019 collapse cleanly
+                elig2 = list(elig)
+                for k in range(m):
+                    if elig[k]:
+                        if k > 0 and seg_lens[s_list[k - 1]] <= 0.25:
+                            elig2[k - 1] = True
+                        if k + 1 < m and seg_lens[s_list[k + 1]] <= 0.25:
+                            elig2[k + 1] = True
+
+                # Process contiguous runs of True in elig2 with length >= 2
+                other_lsegs = [lsegs[i] for i in range(len(lsegs)) if i not in set(s_list)]
+                k = 0
+                while k < m:
+                    if not elig2[k]:
+                        k += 1
+                        continue
+                    k2 = k
+                    while k2 < m and elig2[k2]:
+                        k2 += 1
+                    run_segs = s_list[k:k2]
+                    if len(run_segs) < 2:
+                        k = k2
+                        continue
+                    run_nodes = nodes[k:k2 + 1]
+                    # Greedy farthest-reachable chord collapse on run_nodes
+                    kept_pts = [run_nodes[0]]
+                    pos = 0
+                    end_idx = len(run_nodes) - 1
+                    while pos < end_idx:
+                        x0, y0 = run_nodes[pos]
+                        best_j = pos + 1
+                        # Scan from farthest down to pos + 2
+                        for j in range(end_idx, pos + 1, -1):
+                            xj, yj = run_nodes[j]
+                            chord_len = math.hypot(xj - x0, yj - y0)
+                            if chord_len < 1e-6:
+                                best_j = j
+                                break
+                            sub_len = sum(seg_lens[run_segs[q]] for q in range(pos, j))
+                            if chord_len > sub_len + 1e-4:
+                                continue
+                            if not clears(x0, y0, xj, yj, layer, net_id, w_chain + _SAFETY):
+                                continue
+                            # Guard against self-crossing with non-chain same-net segs
+                            cand_seg = Segment(x0, y0, xj, yj, w_chain, layer, net_id)
+                            if any(segments_cross(cand_seg, osg)[0] for osg in other_lsegs):
+                                continue
+                            best_j = j
+                            break
+                        kept_pts.append(run_nodes[best_j])
+                        pos = best_j
+
+                    new_count = len(kept_pts) - 1
+                    if new_count < len(run_segs):
+                        repl = []
+                        for p_i in range(new_count):
+                            ax, ay = kept_pts[p_i]
+                            bx, by = kept_pts[p_i + 1]
+                            if math.hypot(bx - ax, by - ay) > 1e-6:
+                                repl.append(Segment(ax, ay, bx, by, w_chain, layer, net_id))
+                        if len(repl) < len(run_segs):
+                            orig_objs = [lsegs[idx] for idx in run_segs]
+                            for osg in orig_objs:
+                                net_drop_ids.add(id(osg))
+                                if id(osg) not in routed_seg_ids and results:
+                                    orig_to_remove.append(osg)
+                            net_new_segs.extend(repl)
+                            # Anchor replacement list to first routed seg in run (if any)
+                            first_routed = next((id(osg) for osg in orig_objs if id(osg) in routed_seg_ids), None)
+                            if first_routed is not None:
+                                net_routed_map[first_routed] = repl
+                            elif results:
+                                added_all.extend(repl)
+                            total_removed += (len(run_segs) - len(repl))
+                            net_changed = True
+                    k = k2
+
+        if net_changed:
+            nets_modified += 1
+            removed_seg_ids |= net_drop_ids
+            seg_replacements.update(net_routed_map)
+            pcb_data.segments = [s for s in pcb_data.segments if id(s) not in net_drop_ids]
+            pcb_data.segments.extend(net_new_segs)
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            bump_copper_epoch(pcb_data)
+
+    # Sync results write-lists
+    if removed_seg_ids or added_all:
+        for r in (results or ()):
+            ns = r.get('new_segments')
+            if not ns:
+                continue
+            out_ns = []
+            changed_r = False
+            for s in ns:
+                sid = id(s)
+                if sid in removed_seg_ids:
+                    changed_r = True
+                    if sid in seg_replacements:
+                        out_ns.extend(seg_replacements[sid])
+                else:
+                    out_ns.append(s)
+            if changed_r:
+                r['new_segments'] = out_ns
+        if added_all:
+            _target = next((r for r in (results or ()) if r.get('new_segments') is not None), None)
+            if _target is not None:
+                _target.setdefault('new_segments', []).extend(added_all)
+
+    return total_removed, nets_modified, orig_to_remove, added_all
+
+
 def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                             clearance: float = 0.1,
                             keep_input_copper: bool = False,

@@ -50,6 +50,7 @@ from pcb_modification import (
     neck_wide_segments_grazing_pads,
     eliminate_redundant_layer_hops,
     restore_wide_net_widths,
+    simplify_micro_arcs,
     smooth_octolinear_chains,
     close_soft_joints,
     merge_collinear_segments,
@@ -433,6 +434,22 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                           | {v.net_id for v in pcb_data.vias}) - set(protect_net_ids)
         else:
             _sub_scope = set(scope_net_ids) - set(protect_net_ids)
+    # Exact-clearance-gated micro-arc chord simplification (R2-5): collapses
+    # 18-80 um staircase chains emitted by nudge_grazing_microshift / fine-grid
+    # rescue before cycle prune & smoothing. Controlled by KICAD_SIMPLIFY_MICRO_ARCS=0.
+    if env_knobs.SIMPLIFY_MICRO_ARCS:
+        _prog("micro-arc simplification")
+        _ma_rem, _ma_nets, _ma_strip, _ = simplify_micro_arcs(
+            results, pcb_data, _sub_scope, clearance=config.clearance,
+            keep_input_copper=keep_input_copper,
+            net_clearances=_nc, board_edge_clearance=_bec,
+            config=config, skip_net_ids=_smooth_skip_net_ids(pcb_data))
+        counts['micro_arcs_removed'] = _ma_rem
+        _trace('micro_arcs')
+        strip.extend(_ma_strip)
+        if _ma_rem:
+            print(f"{label}Micro-arc simplify: removed {_ma_rem} redundant "
+                  f"micro-segment(s) across {_ma_nets} net(s) (R2-5)")
     if cycles:
         _prog("cycle prune")
         _cy_segs, _cy_nets, _cy_strip = prune_redundant_cycles(

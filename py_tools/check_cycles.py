@@ -73,12 +73,52 @@ def net_cyclomatic(segs, vias, pads, tol=TOL):
     n = len(P)
     find, union = _union_find(n)
 
-    # cluster coincident endpoints on the same layer
+    # Precompute each segment's length so micro-segments shorter than `tol`
+    # (e.g. 18-35 um curve steps from nudge_grazing_microshift) never collapse
+    # their own opposite endpoints into a phantom self-loop (R2-5).
+    seg_lens = [
+        math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+        for s in segs
+    ]
+
+    # cluster coincident endpoints on the same layer in two passes:
+    #   Pass 1: exact joints (dist <= 1e-4 mm)
+    #   Pass 2: tolerance-matched joints (1e-4 < dist < tol), sorted by distance,
+    #           skipping any merge that would collapse the two endpoints of an
+    #           existing non-zero segment into a phantom self-loop (R2-5).
+    near_pairs = []
     for a in range(n):
         xa, ya, la = P[a]
         for b in range(a + 1, n):
-            if P[b][2] == la and abs(P[b][0] - xa) < tol and abs(P[b][1] - ya) < tol:
-                union(a, b)
+            if P[b][2] != la:
+                continue
+            dx = abs(P[b][0] - xa)
+            dy = abs(P[b][1] - ya)
+            if dx >= tol or dy >= tol:
+                continue
+            d = math.hypot(dx, dy)
+            if d <= 1e-4:
+                if (a ^ 1) != b or seg_lens[a >> 1] <= 1e-6:
+                    union(a, b)
+            else:
+                near_pairs.append((d, a, b))
+    if near_pairs:
+        near_pairs.sort()
+        # Track active non-zero segment bridges between union-find clusters
+        nz_segs = [(i, 2 * i, 2 * i + 1) for i, L in enumerate(seg_lens) if L > 1e-6]
+        for _d, a, b in near_pairs:
+            ra, rb = find(a), find(b)
+            if ra == rb:
+                continue
+            # Refuse merge if any non-zero segment already directly bridges ra <-> rb
+            collapses = False
+            for _si, u, v in nz_segs:
+                ru, rv = find(u), find(v)
+                if (ru == ra and rv == rb) or (ru == rb and rv == ra):
+                    collapses = True
+                    break
+            if not collapses:
+                union(ra, rb)
 
     # vias / through-hole pads bridge layers: union every port within copper reach
     def join_near(cx, cy, reach):
@@ -112,9 +152,10 @@ def net_cyclomatic(segs, vias, pads, tol=TOL):
         for r, (cx, cy, _cl) in rep_items:
             if r == ra or r == rb or s.layer not in rep_layers[r]:
                 continue
-            if point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, tol) \
-               and not points_match(cx, cy, s.start_x, s.start_y, tol) \
-               and not points_match(cx, cy, s.end_x, s.end_y, tol):
+            seg_tol = min(tol, 0.45 * seg_lens[si]) if seg_lens[si] > 1e-6 else tol
+            if seg_lens[si] > 1e-6 and point_on_segment(cx, cy, s.start_x, s.start_y, s.end_x, s.end_y, seg_tol) \
+               and not points_match(cx, cy, s.start_x, s.start_y, max(seg_tol, 1e-4)) \
+               and not points_match(cx, cy, s.end_x, s.end_y, max(seg_tol, 1e-4)):
                 extra_splits[si].add(r)
 
     # --- cyclomatic on the (split) graph ---
@@ -161,6 +202,8 @@ def main():
     zoned = {z.net_id for z in pour_zones(getattr(pcb, 'zones', None))}
     segs_by_net = defaultdict(list)
     for s in pcb.segments:
+        if s.net_id == 0 or getattr(s, 'graphic', False):
+            continue
         segs_by_net[s.net_id].append(s)
 
     rows = []

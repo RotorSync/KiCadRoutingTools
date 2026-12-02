@@ -179,6 +179,10 @@ def refresh() -> None:
     # elevated via_cost and relaxed direction_preference_cost, committing
     # strictly iff vias (or 2L plane-layer copper) strictly drop with 0 new DRC.
     g['VIA_POLISH'] = _s('KICAD_VIA_POLISH', '1') != '0'
+    # Exact-clearance-gated micro-arc chord simplification (R2-5): collapses
+    # chains of 18-80 um micro-segments (e.g. from nudge_grazing_microshift)
+    # into minimal exact-clearance-verified chords. =0 disables for A/B.
+    g['SIMPLIFY_MICRO_ARCS'] = _s('KICAD_SIMPLIFY_MICRO_ARCS', '1') != '0'
     # PR #535's idea as a #189 escalation rung: when the in-pad unblock via
     # fails (or #581 forbids via-in-pad), search this radius (mm) around the
     # boxed pad for the first spot where a through-via is legal on every
