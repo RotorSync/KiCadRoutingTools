@@ -606,6 +606,36 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                   f"{_sm_nets} net(s), -{_sm_stats.get('saved_mm', 0.0):.2f} mm "
                   f"of copper (#536)")
 
+    # Second quick layer-hop pass AFTER smoothing: smoothing collapses
+    # staircases and opens fresh F.Cu corridors, letting B.Cu hops collapse up
+    # onto F.Cu cleanly. If any hop collapses, re-smooth only the changed nets.
+    if _hop_on and _sm_on:
+        _hl2_hops, _hl2_vias, _hl2_s_strip, _hl2_v_strip, _hl2_added, _hl2_stats = (
+            eliminate_redundant_layer_hops(
+                results, pcb_data, _sub_scope, clearance=config.clearance,
+                keep_input_copper=keep_input_copper,
+                net_clearances=_nc, board_edge_clearance=_bec,
+                config=config,
+                skip_net_ids=_smooth_skip_net_ids(pcb_data)))
+        if _hl2_hops:
+            counts['hops_eliminated'] = counts.get('hops_eliminated', 0) + _hl2_hops
+            counts['hop_vias_removed'] = counts.get('hop_vias_removed', 0) + _hl2_vias
+            strip.extend(_hl2_s_strip)
+            out.input_strip_vias.extend(_hl2_v_strip)
+            print(f"{label}Layer-hop elimination (post-smooth): collapsed "
+                  f"{_hl2_hops} hop(s), removed {_hl2_vias} via(s)"
+                  + (f", -{_hl2_stats.get('saved_bcu_mm', 0.0):.1f} mm B.Cu"
+                     if _hl2_stats.get('saved_bcu_mm', 0.0) > 0.05 else ""))
+            _hl2_nets = {s.net_id for s in _hl2_added}
+            if _hl2_nets:
+                _sm2_n, _, _sm2_strip, _, _ = smooth_octolinear_chains(
+                    results, pcb_data, _hl2_nets, clearance=config.clearance,
+                    keep_input_copper=keep_input_copper,
+                    net_clearances=_nc, board_edge_clearance=_bec,
+                    config=config,
+                    skip_net_ids=_smooth_skip_net_ids(pcb_data))
+                strip.extend(_sm2_strip)
+
     # Beautification pass 1 (9c): professional hand-routing look. PASS A trims
     # genuinely-dangling copper back to the last real junction; PASS B re-bends
     # acute/odd-angle pad entries to enter near-perpendicular to the pad edge.

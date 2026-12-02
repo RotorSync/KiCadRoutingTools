@@ -221,7 +221,8 @@ def _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     return True
 
 
-def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None):
+def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None,
+                same_net_segs=None):
     """Try to re-bend entry segment s so it enters pad perpendicular to its edge.
 
     Solves the bend distance ``t`` analytically along the pad face normal
@@ -304,18 +305,70 @@ def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None):
             if not _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w, clr, nc):
                 return False
         if extra_foreign:
+            from geometry_utils import segments_intersect
             from pcb_modification import _seg_seg_min_dist
             eff = max(clr, nc.get(net_id, clr)) if nc else clr
             for osg in extra_foreign.get(layer, ()):
                 if osg.net_id == net_id:
                     continue
                 req = max(eff, nc.get(osg.net_id, clr) if nc else clr) + (w + osg.width) / 2.0
-                if _seg_seg_min_dist(x1, y1, x2, y2,
-                                     osg.start_x, osg.start_y, osg.end_x, osg.end_y) < req - 1e-4:
+                if (segments_intersect(x1, y1, x2, y2,
+                                       osg.start_x, osg.start_y, osg.end_x, osg.end_y)
+                        or _seg_seg_min_dist(x1, y1, x2, y2,
+                                             osg.start_x, osg.start_y, osg.end_x, osg.end_y) < req - 1e-4):
                     return False
         return True
 
+    def _same_net_ok(bx, by):
+        """Ensure the new bend F->B->E does not touch or cross another segment
+        of the same net away from endpoints F and E (prevents closing loops)."""
+        if not same_net_segs:
+            return True
+        from geometry_utils import segments_intersect
+        from pcb_modification import _seg_seg_min_dist, _pt_seg
+        tol = 0.025
+        for osg in same_net_segs:
+            if osg is s or osg.layer != layer:
+                continue
+            # Check F->B and B->E against osg; allow contact only at F or E
+            if _pt_seg(bx, by, osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= tol:
+                return False
+            for (ax, ay, cx, cy) in ((fx, fy, bx, by), (bx, by, ex, ey)):
+                touches = (
+                    segments_intersect(ax, ay, cx, cy,
+                                       osg.start_x, osg.start_y, osg.end_x, osg.end_y)
+                    or _seg_seg_min_dist(ax, ay, cx, cy,
+                                         osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= tol
+                )
+                if touches:
+                    # Only acceptable if osg shares endpoint F or E AND does not
+                    # cross or overlap the interior of the new leg.
+                    at_end = (
+                        _pt_seg(fx, fy, osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= tol
+                        or _pt_seg(ex, ey, osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= tol
+                    )
+                    if not at_end:
+                        return False
+                    mx, my = 0.5 * (ax + cx), 0.5 * (ay + cy)
+                    if _pt_seg(mx, my, osg.start_x, osg.start_y, osg.end_x, osg.end_y) <= tol:
+                        return False
+                    # If osg touches F or E, also check no interior X-crossing
+                    if segments_intersect(ax, ay, cx, cy,
+                                          osg.start_x, osg.start_y, osg.end_x, osg.end_y):
+                        # Only legal if osg's endpoint IS at F or E (not crossing mid-segment)
+                        end_match = (
+                            _m.hypot(osg.start_x - fx, osg.start_y - fy) <= tol
+                            or _m.hypot(osg.end_x - fx, osg.end_y - fy) <= tol
+                            or _m.hypot(osg.start_x - ex, osg.start_y - ey) <= tol
+                            or _m.hypot(osg.end_x - ex, osg.end_y - ey) <= tol
+                        )
+                        if not end_match:
+                            return False
+        return True
+
     for (_side, _tot, _at, bx, by) in candidates:
+        if not _same_net_ok(bx, by):
+            continue
         if not _clear_seg(fx, fy, bx, by):
             continue
         if not _clear_seg(bx, by, ex, ey):
@@ -360,33 +413,61 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
         for pad in pads:
             shape = getattr(pad,'shape','')
             if shape == 'circle': continue
-            # find entry segment (endpoint closest to pad center)
+            from check_drc import point_to_pad_distance
+            from kicad_parser import pad_is_plated_through
+            p_layers = list(getattr(pad, 'layers', None) or ())
+            p_any_cu = pad_is_plated_through(pad) or any('*' in L for L in p_layers)
+            # find entry segment on pad's copper layer (endpoint closest to pad center)
             best=None; best_d=1e9
             for s in segs:
                 if getattr(s, 'graphic', False) or is_immutable_copper(s):
                     continue
                 if readonly_seg_ids and id(s) in readonly_seg_ids:
                     continue
+                if not p_any_cu and p_layers and s.layer not in p_layers:
+                    continue
                 for (px,py) in ((s.start_x,s.start_y),(s.end_x,s.end_y)):
                     d=_m.hypot(px-pad.global_x,py-pad.global_y)
                     if d<best_d: best_d=d; best=s
             if best is None: continue
-            # only consider pads where a trace actually enters (within reach)
-            reach = max(getattr(pad,'size_x',0),getattr(pad,'size_y',0))*1.5 + 0.5
-            if best_d > reach: continue
-            # compute entry angle vs face normal
+            # compute entry endpoint E (on pad) and far endpoint F
             d_start=_m.hypot(best.start_x-pad.global_x,best.start_y-pad.global_y)
             d_end=_m.hypot(best.end_x-pad.global_x,best.end_y-pad.global_y)
             if d_start<=d_end:
                 E=(best.start_x,best.start_y);F=(best.end_x,best.end_y)
             else:
                 E=(best.end_x,best.end_y);F=(best.start_x,best.start_y)
+            # Segment must actually land on this pad (not merely pass nearby)
+            if point_to_pad_distance(E[0], E[1], pad) > (best.width or 0.2) / 2.0 + 0.05:
+                continue
+            # Never re-bend a segment that carries an interior same-net T-junction
+            from pcb_modification import _pt_seg
+            has_t = False
+            for osg in segs:
+                if osg is best or osg.layer != best.layer:
+                    continue
+                for (ox, oy) in ((osg.start_x, osg.start_y), (osg.end_x, osg.end_y)):
+                    if (_m.hypot(ox - E[0], oy - E[1]) <= 0.025
+                            or _m.hypot(ox - F[0], oy - F[1]) <= 0.025):
+                        continue
+                    if _pt_seg(ox, oy, best.start_x, best.start_y, best.end_x, best.end_y) <= 0.025:
+                        has_t = True
+                        break
+                if has_t:
+                    break
+            if has_t:
+                continue
+            # compute entry angle vs face normal and major axis: both
+            # near-perpendicular face entry (<=30 deg) and clean straight axial
+            # entry along the pad's major axis (<=15 deg) are already clean.
             entry_dir=_m.degrees(_m.atan2(E[1]-F[1],E[0]-F[0]))%180.0
-            _,face_normal=_pad_entry_info(pad)
-            d=_angle_between(entry_dir%180.0,(face_normal)%180.0)
-            if d<=30: continue  # already good
+            long_axis,face_normal=_pad_entry_info(pad)
+            if (_angle_between(entry_dir, face_normal) <= 30.0
+                    or _angle_between(entry_dir, long_axis) <= 15.0):
+                continue  # already clean orthogonal/axial entry
             res=_try_rebend(pcb_data,nid,best,pad,
-                            clears_fn=clears_fn, extra_foreign=extra_foreign)
+                            clears_fn=clears_fn, extra_foreign=extra_foreign,
+                            same_net_segs=segs)
             if res is None: continue
             r_segs,a_segs=res
             # Connectivity is preserved BY CONSTRUCTION: the re-bend replaces

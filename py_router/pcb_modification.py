@@ -5689,30 +5689,31 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
     }
 
     def _cost_accepts(L_src, L_dst, cand_len, old_len, n_vias_saved):
-        if cand_len > old_len * 1.45 + 3.0:
-            return False
         c_src = layer_cost_map.get(L_src, 1.0)
         c_dst = layer_cost_map.get(L_dst, 1.0)
-        if c_dst <= c_src + 1e-9:
-            return True  # same or cheaper layer + fewer vias: always win
-        # Moving to a higher-cost or poured layer (e.g. F.Cu -> B.Cu on a 2L
-        # board with a B.Cu ground plane): keep moved length bounded so we
-        # eliminate short hops / TH-pad vias without dumping long trunks onto
-        # a ground-plane layer.
-        ratio = c_dst / max(c_src, 1e-6)
-        if ratio > 3.5:
-            # Explicit high layer-cost penalty (e.g. 1.0 vs 8.0 GND-plane
-            # preservation): only collapse short hops onto the high-cost layer.
-            max_move = max(5.0, via_cost_mm / max(1.0, c_dst - c_src)) * n_vias_saved
-        elif L_dst in poured_layers:
-            # Default 2L layer bias with a pour zone on L_dst: allow medium
-            # hops / TH-pad collapses without dumping huge trunks onto the pour.
-            max_move = max(14.0, 1.5 * via_cost_mm / max(1.0, c_dst - c_src)) * n_vias_saved
-        else:
-            max_move = max(16.0, 2.0 * via_cost_mm / max(1.0, c_dst - c_src)) * n_vias_saved
-        return cand_len <= max_move
+        # Never push non-poured copper onto a poured plane layer (e.g. F.Cu ->
+        # B.Cu GND pour), which slices return paths and can starve TH thermals.
+        if L_dst in poured_layers and L_src not in poured_layers:
+            return False
+        # Strictly obey layer_costs: never push copper onto a higher-cost layer.
+        if c_dst > c_src + 1e-9:
+            return False
+        if c_dst < c_src - 1e-9 or (L_src in poured_layers and L_dst not in poured_layers):
+            # Moving OFF a higher-cost or poured plane layer (e.g. B.Cu -> F.Cu):
+            # double win (fewer vias + cleaner ground plane); allow slightly
+            # wider detour around single-layer obstacles.
+            return cand_len <= old_len * 1.65 + 4.0
+        # Equal-cost layers with no pour-plane violation:
+        # On 2-layer boards without explicit pours/costs, still keep B.Cu clean:
+        # never push a 1-via F.Cu->B.Cu TH-pad run onto B.Cu, and cap 2-via
+        # B.Cu->F.Cu->B.Cu hop collapses to short local spans (<= 6.5mm).
+        if len(copper_layers) == 2 and L_src == 'F.Cu' and L_dst == 'B.Cu':
+            if n_vias_saved < 2:
+                return False
+            return cand_len <= min(6.5, old_len * 1.25 + 1.0)
+        return cand_len <= old_len * 1.45 + 3.0
 
-    def _local_single_layer_route(ptA, ptB, L_dst, net_id, w, old_len):
+    def _local_single_layer_route(ptA, ptB, L_src, L_dst, net_id, w, old_len):
         """Fast bounded 8-direction octolinear A* on L_dst inside a tight local
         window around ptA..ptB. Every returned segment is still verified by the
         exact clears() kernel afterward."""
@@ -5720,16 +5721,21 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         span = math.hypot(ptB[0] - ptA[0], ptB[1] - ptA[1])
         if span < 0.15 or span > 32.0:
             return None
+        c_src = layer_cost_map.get(L_src, 1.0)
+        c_dst = layer_cost_map.get(L_dst, 1.0)
+        down_cost = (c_dst < c_src - 1e-9) or (L_src in poured_layers and L_dst not in poured_layers)
         step = max(0.1, float(getattr(config, 'grid_step', 0.1) or 0.1))
-        margin = min(5.5, max(2.5, span * 0.45))
+        margin = (min(8.0, max(3.5, span * 0.5)) if down_cost
+                  else min(5.0, max(2.5, span * 0.4)))
         x0 = min(ptA[0], ptB[0]) - margin
         x1 = max(ptA[0], ptB[0]) + margin
         y0 = min(ptA[1], ptB[1]) - margin
         y1 = max(ptA[1], ptB[1]) + margin
         nx = int(math.ceil((x1 - x0) / step)) + 1
         ny = int(math.ceil((y1 - y0) / step)) + 1
-        if nx * ny > 12000:
-            step = max(step, math.sqrt((x1 - x0) * (y1 - y0) / 9000.0))
+        cap_cells = 18000 if down_cost else 12000
+        if nx * ny > cap_cells:
+            step = max(step, math.sqrt((x1 - x0) * (y1 - y0) / (cap_cells * 0.75)))
             nx = int(math.ceil((x1 - x0) / step)) + 1
             ny = int(math.ceil((y1 - y0) / step)) + 1
 
@@ -5833,13 +5839,17 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             dy = abs(a[1] - b[1])
             return max(dx, dy) + 0.41421356 * min(dx, dy)
 
-        max_g_cost = (min(old_len * 1.45 + 3.0, old_len + 12.0)) / step
+        max_g_cost = (
+            (min(old_len * 1.65 + 4.0, old_len + 16.0) if down_cost
+             else min(old_len * 1.45 + 3.0, old_len + 12.0)) / step
+        )
+        max_exp = 2500 if down_cost else 1200
         pq = [(oct_h(sg, gg), 0.0, sg, -1)]
         best_g = {sg: 0.0}
         came = {}
         expansions = 0
         found = False
-        while pq and expansions < 1200:
+        while pq and expansions < max_exp:
             _f, g, cur, pdir = heapq.heappop(pq)
             if g > best_g.get(cur, 1e18) + 1e-6:
                 continue
@@ -5946,7 +5956,9 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                 # Allow contact near anchor points (where the hop attaches)
                 d_min = _seg_seg_min_dist(cs.start_x, cs.start_y, cs.end_x, cs.end_y,
                                           ds.start_x, ds.start_y, ds.end_x, ds.end_y)
-                if d_min > tol:
+                x_hit = segments_intersect(cs.start_x, cs.start_y, cs.end_x, cs.end_y,
+                                           ds.start_x, ds.start_y, ds.end_x, ds.end_y)
+                if d_min > tol and not x_hit:
                     continue
                 # Touching ds is OK only if every contact lies at an anchor
                 # endpoint of cs and ds is incident to that anchor.
@@ -6213,10 +6225,8 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
 
                     n_vias_saved = len(v_touch)
                     old_len = sum(_seg_len(s) for s in comp)
-                    c_src = layer_cost_map.get(L_src, 1.0)
-                    c_dst = layer_cost_map.get(L_dst, 1.0)
-                    # Quick length lower bound for cost check
-                    if c_dst > c_src and (n_vias_saved * via_cost_mm <= 0.0):
+                    # Fast direction/cost rejection before generating candidates
+                    if not _cost_accepts(L_src, L_dst, 0.0, old_len, n_vias_saved):
                         continue
 
                     # Find exact L_dst anchor coordinates for each v in v_touch
@@ -6383,7 +6393,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                             ptA = via_anchor[id(v_touch[0])]
                             ptB = (p_touch[0].global_x, p_touch[0].global_y)
                         astar_cand = _local_single_layer_route(
-                            ptA, ptB, L_dst, net_id, max_w, old_len)
+                            ptA, ptB, L_src, L_dst, net_id, max_w, old_len)
                         if astar_cand and _try_candidate(astar_cand):
                             chosen = astar_cand
 
@@ -6532,11 +6542,12 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
     def _width_ladder(cur_w, target_w):
         ladder = [round(target_w, 4)]
         span = target_w - cur_w
-        if span > 0.12:
-            for frac in (0.67, 0.33):
-                mid = round(cur_w + frac * span, 2)
-                if cur_w + 0.02 < mid < target_w - 0.02 and mid not in ladder:
-                    ladder.append(mid)
+        if span >= 0.20:
+            # One clean intermediate step on wide power trunks (avoids 4-level
+            # staircasing on fine-pitch 0.15->0.30 signal nets).
+            mid = round(cur_w + 0.5 * span, 2)
+            if cur_w + 0.03 < mid < target_w - 0.03 and mid not in ladder:
+                ladder.append(mid)
         return ladder
 
     def _clears_w(x1, y1, x2, y2, layer, net_id, w):
@@ -6617,6 +6628,13 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                         chosen_w = w_try
                         break
                 pc_widths.append(chosen_w)
+
+            # Suppress isolated single-chunk wide bumps sandwiched between two
+            # narrower chunks so tight necks aren't chopped into 3 micro-pieces.
+            if n_pcs >= 3:
+                for k in range(1, n_pcs - 1):
+                    if pc_widths[k] > pc_widths[k - 1] + 1e-6 and pc_widths[k] > pc_widths[k + 1] + 1e-6:
+                        pc_widths[k] = max(pc_widths[k - 1], pc_widths[k + 1])
 
             if not any(w > cur_w + 0.01 for w in pc_widths):
                 continue

@@ -116,9 +116,54 @@ def test_keepout_and_locked_guards():
     print("  PASS: keepout, locked, and readonly guards hold")
 
 
+def test_same_net_crossing_guard():
+    """Pad-entry re-bend must never touch or cross another segment of the same
+    net away from endpoints F/E (which would create a closed loop)."""
+    pad = _pad('U1', '1', 1.237, 2.419, 1, sx=0.6, sy=1.4, rot=0.0)
+    seg = Segment(start_x=2.113, start_y=3.295, end_x=1.237, end_y=2.419,
+                  width=0.2, layer='F.Cu', net_id=1)
+    # Same-net segment running horizontally right across both possible bend points
+    # B=(2.113, 2.419) and B'=(1.237, 2.419) area: vertical same-net segment at x=1.8
+    # crossing the candidate bend region (and also at x=0.8 on the opposite side).
+    other1 = Segment(start_x=1.8, start_y=1.0, end_x=1.8, end_y=4.0,
+                     width=0.2, layer='F.Cu', net_id=1)
+    other2 = Segment(start_x=0.8, start_y=1.0, end_x=0.8, end_y=4.0,
+                     width=0.2, layer='F.Cu', net_id=1)
+    pcb = _pcb([seg, other1, other2], [pad])
+    cfg = GridRouteConfig(track_width=0.2, clearance=0.2, layers=['F.Cu', 'B.Cu'])
+    rem, add = beautify_pad_entry(pcb, config=cfg)
+    assert len(rem) == 0 and len(add) == 0, \
+        f"same-net crossing should block rebend, got rem={len(rem)} add={len(add)}"
+    print("  PASS: same-net crossing guard prevents loop creation")
+
+
+def test_axial_entry_and_wrong_layer_untouched():
+    """Clean straight entry along a rectangular pad's major axis (e.g. exiting
+    out the narrow end of an IC pin) must NOT be turned into a 2-segment dogleg,
+    and a segment on the wrong layer passing under the pad must not be grabbed."""
+    pad = _pad('U1', '1', 1.237, 2.419, 1, sx=0.6, sy=1.4, rot=0.0)
+    # Straight vertical entry along long_axis (90 deg)
+    seg_axial = Segment(start_x=1.237, start_y=4.5, end_x=1.237, end_y=2.419,
+                        width=0.2, layer='F.Cu', net_id=1)
+    pcb = _pcb([seg_axial], [pad])
+    cfg = GridRouteConfig(track_width=0.2, clearance=0.2, layers=['F.Cu', 'B.Cu'])
+    rem, add = beautify_pad_entry(pcb, config=cfg)
+    assert len(rem) == 0 and len(add) == 0, f"axial entry should stay straight, got {len(add)}"
+
+    # Diagonal segment on B.Cu under an F.Cu-only SMD pad must not be touched
+    seg_bcu = Segment(start_x=2.113, start_y=3.295, end_x=1.237, end_y=2.419,
+                      width=0.2, layer='B.Cu', net_id=1)
+    pcb2 = _pcb([seg_bcu], [pad])
+    rem2, add2 = beautify_pad_entry(pcb2, config=cfg)
+    assert len(rem2) == 0 and len(add2) == 0, "wrong-layer segment must not be grabbed"
+    print("  PASS: clean axial entry and wrong-layer segment untouched")
+
+
 def main():
     test_offgrid_pad_gets_exact_octolinear_rebend()
     test_keepout_and_locked_guards()
+    test_same_net_crossing_guard()
+    test_axial_entry_and_wrong_layer_untouched()
     print("ALL PASS")
     return 0
 

@@ -20,7 +20,7 @@ for p in (ROOT, os.path.join(ROOT, 'py_router'), os.path.join(ROOT, 'py_tools'))
         sys.path.insert(0, p)
 
 from types import SimpleNamespace
-from kicad_parser import Pad, Via, Segment, Net, PCBData, Footprint
+from kicad_parser import Pad, Via, Segment, Net, PCBData, Footprint, Zone
 from pcb_modification import eliminate_redundant_layer_hops
 from check_connected import check_net_connectivity
 
@@ -253,6 +253,58 @@ def test_fixed_point_cascading():
     print("  PASS: fixed-point cascading hop elimination")
 
 
+def test_never_pushes_onto_poured_or_higher_cost_layer():
+    """#201/#202 regression guard: never move copper from a non-poured or lower-cost
+    layer onto a poured plane layer (e.g. sonde_u B.Cu GND) or higher-cost layer."""
+    # Case 1: 1-via TH-pad F.Cu -> B.Cu with B.Cu GND pour zone (equal layer_costs)
+    p_b = _pad('U1', '1', 0.0, 0.0, 1, layers=['B.Cu'], drill=0.0, pad_type='smd')
+    p_th = _pad('U2', '1', 10.0, 0.0, 1, layers=['*.Cu'], drill=0.8, pad_type='thru_hole')
+    s1 = _seg(0.0, 0.0, 4.0, 0.0, 1, 'B.Cu')
+    v1 = _via(4.0, 0.0, 1)
+    s2 = _seg(4.0, 0.0, 10.0, 0.0, 1, 'F.Cu')
+    pcb = _pcb([s1, s2], [v1], [p_b, p_th])
+    pcb.zones = [Zone(net_id=99, net_name='GND', layer='B.Cu',
+                      polygon=[(-5, -5), (25, -5), (25, 25), (-5, 25)])]
+    wl = [{'new_segments': [s1, s2], 'new_vias': [v1]}]
+    hops, vias_rm, _, _, _, _ = eliminate_redundant_layer_hops(
+        wl, pcb, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 1.0)))
+    assert hops == 0 and vias_rm == 0 and len(pcb.vias) == 1, \
+        f"must not push F.Cu onto poured B.Cu, got {hops}/{vias_rm}"
+
+    # Case 2: 2-via B.Cu -> F.Cu -> B.Cu with B.Cu GND pour zone must ALSO stay on F.Cu
+    p_b2 = _pad('U2', '2', 10.0, 0.0, 1, layers=['B.Cu'], drill=0.0, pad_type='smd')
+    s_a = _seg(0.0, 0.0, 3.0, 0.0, 1, 'B.Cu')
+    v_a = _via(3.0, 0.0, 1)
+    s_m = _seg(3.0, 0.0, 7.0, 0.0, 1, 'F.Cu')
+    v_b = _via(7.0, 0.0, 1)
+    s_c = _seg(7.0, 0.0, 10.0, 0.0, 1, 'B.Cu')
+    pcb2 = _pcb([s_a, s_m, s_c], [v_a, v_b], [p_b, p_b2])
+    pcb2.zones = [Zone(net_id=99, net_name='GND', layer='B.Cu',
+                       polygon=[(-5, -5), (25, -5), (25, 25), (-5, 25)])]
+    wl2 = [{'new_segments': [s_a, s_m, s_c], 'new_vias': [v_a, v_b]}]
+    hops2, vias2, _, _, _, _ = eliminate_redundant_layer_hops(
+        wl2, pcb2, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 1.0)))
+    assert hops2 == 0 and vias2 == 0 and len(pcb2.vias) == 2, \
+        f"must not collapse 2-via hop onto poured B.Cu, got {hops2}/{vias2}"
+
+    # Case 3: higher layer_cost on B.Cu (1.0, 3.0) with no pours refuses F.Cu -> B.Cu
+    pcb3 = _pcb([s_a, s_m, s_c], [v_a, v_b], [p_b, p_b2])
+    wl3 = [{'new_segments': [s_a, s_m, s_c], 'new_vias': [v_a, v_b]}]
+    hops3, vias3, _, _, _, _ = eliminate_redundant_layer_hops(
+        wl3, pcb3, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 3.0)))
+    assert hops3 == 0 and vias3 == 0 and len(pcb3.vias) == 2, \
+        f"must not move onto higher-cost B.Cu, got {hops3}/{vias3}"
+
+    # Case 4: 2L board equal cost without pour still refuses 1-via F.Cu -> B.Cu TH move
+    pcb4 = _pcb([s1, s2], [v1], [p_b, p_th])
+    wl4 = [{'new_segments': [s1, s2], 'new_vias': [v1]}]
+    hops4, vias4, _, _, _, _ = eliminate_redundant_layer_hops(
+        wl4, pcb4, None, clearance=0.2, config=_cfg(layer_costs=(1.0, 1.0)))
+    assert hops4 == 0 and vias4 == 0 and len(pcb4.vias) == 1, \
+        f"must not push 1-via F.Cu TH run onto B.Cu on 2L board, got {hops4}/{vias4}"
+    print("  PASS: never pushes copper onto poured or higher-cost layer")
+
+
 def main():
     test_two_via_hop_collapse()
     test_foreign_blocker_prevents_unsafe_collapse()
@@ -260,6 +312,7 @@ def main():
     test_one_via_plated_th_pad_collapse()
     test_locked_and_skip_nets_untouched()
     test_fixed_point_cascading()
+    test_never_pushes_onto_poured_or_higher_cost_layer()
     print("ALL PASS")
     return 0
 
