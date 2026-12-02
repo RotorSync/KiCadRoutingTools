@@ -48,6 +48,7 @@ from pcb_modification import (
     sweep_dead_ends,
     trim_dangles_past_body_anchor,
     neck_wide_segments_grazing_pads,
+    eliminate_redundant_layer_hops,
     smooth_octolinear_chains,
     close_soft_joints,
     merge_collinear_segments,
@@ -533,6 +534,37 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         if _necked:
             print(f"{label}Width neck: narrowed {_necked} wide segment(s) "
                   f"grazing a foreign pad")
+
+    # Post-route via & layer-hop elimination (9a): collapse redundant 2-via
+    # hops and 1-via plated TH-pad hops onto a single layer before octolinear
+    # smoothing so the merged single-layer chain can also be straightened.
+    # Follows the same front default as smoothing (ON for signal routing, OFF
+    # for diff pairs / guide corridors / plane round-trips); KICAD_HOP_ELIM
+    # overrides ('1' on / '0' off, '' = front default).
+    _hop_env = (env_knobs.HOP_ELIM or '').strip().lower()
+    if _hop_env == '':
+        _hop_on = smooth and not getattr(config, 'guide_corridor_enabled', False)
+    else:
+        _hop_on = _hop_env in ('1', 'true', 'on')
+    if _hop_on:
+        _prog("layer-hop elimination")
+        _hl_hops, _hl_vias, _hl_s_strip, _hl_v_strip, _hl_added, _hl_stats = (
+            eliminate_redundant_layer_hops(
+                results, pcb_data, _sub_scope, clearance=config.clearance,
+                keep_input_copper=keep_input_copper,
+                net_clearances=_nc, board_edge_clearance=_bec,
+                config=config,
+                skip_net_ids=_smooth_skip_net_ids(pcb_data)))
+        counts['hops_eliminated'] = _hl_hops
+        counts['hop_vias_removed'] = _hl_vias
+        _trace('hop_elim')
+        strip.extend(_hl_s_strip)
+        out.input_strip_vias.extend(_hl_v_strip)
+        if _hl_hops:
+            print(f"{label}Layer-hop elimination: collapsed {_hl_hops} hop(s), "
+                  f"removed {_hl_vias} via(s) across {_hl_stats.get('nets', 0)} net(s)"
+                  + (f", -{_hl_stats.get('saved_bcu_mm', 0.0):.1f} mm B.Cu"
+                     if _hl_stats.get('saved_bcu_mm', 0.0) > 0.05 else ""))
 
     # Octolinear smoothing (#536): collapse grid-A* staircase micro-jogs
     # into a single diagonal+axis run. Last copper-SHAPE pass by design --

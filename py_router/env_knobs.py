@@ -328,6 +328,12 @@ def refresh() -> None:
     # shortcut may inflict are the plane finalize / kicad-oracle recheck's
     # job, which runs after cleanup on both fronts.
     g['SMOOTH_ROUTE'] = _s('KICAD_SMOOTH_ROUTE', '')
+    # Post-route via & layer-hop elimination (cleanup_pipeline pass 9a):
+    # collapses redundant 2-via hops and 1-via plated TH-pad hops onto a single
+    # layer using exact clearance kernels + connectivity verification.
+    # Tri-state like KICAD_SMOOTH_ROUTE: '' = front default (follows smooth),
+    # '1' forces on, '0' forces off.
+    g['HOP_ELIM'] = _s('KICAD_HOP_ELIM', '')
     # Beautification pass 1 (cleanup_pipeline pass 9c): professional
     # hand-routing look -- PASS A trims genuinely-dangling copper back to the
     # last real junction, PASS B re-bends acute/odd-angle pad entries to enter
