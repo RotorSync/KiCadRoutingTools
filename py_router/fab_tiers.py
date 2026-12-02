@@ -879,7 +879,22 @@ def escalation_summary():
     """The per-run ledger as JSON-ready data (the JSON_SUMMARY ``design_rules``
     block). ``count`` is the number of recorded narrowings; ``fab_tier_escalations``
     the number of standard->advanced descents (only possible under tier auto)."""
-    rows = list(_LEDGER['narrowed'])
+    # R2-4: coalesce identical narrowing rows by summing `count` so repeated
+    # retry attempts don't bloat JSON_SUMMARY to >1 MB on dense boards while
+    # preserving exact totals and per-site/per-net disclosures.
+    merged = {}
+    rows = []
+    for r in _LEDGER['narrowed']:
+        key = (r.get('net'), r.get('net_name'), r.get('kind'),
+               r.get('requested'), r.get('delivered'), r.get('site'),
+               r.get('length_mm'))
+        prev = merged.get(key)
+        if prev is not None:
+            prev['count'] += int(r.get('count', 1))
+        else:
+            cp = dict(r)
+            merged[key] = cp
+            rows.append(cp)
     by_kind = {}
     for r in rows:
         k = r['kind']

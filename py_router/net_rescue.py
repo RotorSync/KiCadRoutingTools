@@ -628,6 +628,113 @@ def _via_step_down(config, net_id, **kw):
     return replace(config, net_via_sizes=nvs, **kw)
 
 
+def _static_pad_escape_clearance_bound(pcb_data, net_id, track_w, via_size, copper_layers):
+    """Conservative geometric upper bound on the clearance achievable to exit
+    every bare (unconnected) SMD pad of ``net_id`` against static foreign pads.
+
+    Returns a float upper bound in mm, or ``None`` if no bare SMD pad is
+    tightly flanked (so no rung should be pruned). Any rescue rung whose
+    clearance strictly exceeds ``bound + 0.015`` is mathematically unroutable
+    even on an empty board and can be skipped without losing quality (R2-4).
+    """
+    from check_drc import point_to_pad_distance
+    from kicad_parser import pad_is_plated_through
+    from net_queries import expand_pad_layers
+
+    pads = pcb_data.pads_by_net.get(net_id, [])
+    if not pads:
+        return None
+
+    # Build/reuse static per-layer pad spatial buckets (pads don't move during rescue)
+    cache = getattr(pcb_data, '_rescue_pad_grid_cache', None)
+    if cache is None:
+        cell = 2.0
+        by_layer = {}
+        for fp in pcb_data.footprints.values():
+            for p in fp.pads:
+                if getattr(p, 'pad_type', '') == 'np_thru_hole':
+                    continue
+                pls = expand_pad_layers(getattr(p, 'layers', None) or (), copper_layers)
+                gx = int(math.floor(p.global_x / cell))
+                gy = int(math.floor(p.global_y / cell))
+                for L in pls:
+                    by_layer.setdefault(L, {}).setdefault((gx, gy), []).append(p)
+        cache = (cell, by_layer)
+        pcb_data._rescue_pad_grid_cache = cache
+    cell, by_layer = cache
+
+    net_segs = [s for s in pcb_data.segments if s.net_id == net_id]
+    net_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+    has_multi_layer = len(copper_layers) >= 2
+
+    tightest = None
+    for pad in pads:
+        if getattr(pad, 'pad_type', '') == 'np_thru_hole' or pad_is_plated_through(pad):
+            continue
+        pls = expand_pad_layers(getattr(pad, 'layers', None) or (), copper_layers)
+        if len(pls) != 1:
+            continue
+        L = next(iter(pls))
+        reach = max(pad.size_x, pad.size_y) * 0.5 + 0.05
+        # If this pad already has same-net copper/via touching it, it's not bare
+        if any(math.hypot(v.x - pad.global_x, v.y - pad.global_y) <= reach for v in net_vias):
+            continue
+        if any(
+            s.layer == L and (
+                math.hypot(s.start_x - pad.global_x, s.start_y - pad.global_y) <= reach
+                or math.hypot(s.end_x - pad.global_x, s.end_y - pad.global_y) <= reach
+            )
+            for s in net_segs
+        ):
+            continue
+
+        grid = by_layer.get(L)
+        if not grid:
+            continue
+        cx, cy = pad.global_x, pad.global_y
+        gx0 = int(math.floor((cx - 2.0) / cell))
+        gx1 = int(math.floor((cx + 2.0) / cell))
+        gy0 = int(math.floor((cy - 2.0) / cell))
+        gy1 = int(math.floor((cy + 2.0) / cell))
+        near_foreign = []
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                for fp in grid.get((gx, gy), ()):
+                    if fp.net_id == net_id:
+                        continue
+                    if math.hypot(fp.global_x - cx, fp.global_y - cy) <= 2.5:
+                        near_foreign.append(fp)
+        if len(near_foreign) < 2:
+            continue
+
+        # Sample 8 perimeter points around pad's rotated rectangle: any surface
+        # trace leaving the pad must cross its boundary near one of these.
+        hx = max(pad.size_x, 0.05) * 0.5
+        hy = max(pad.size_y, 0.05) * 0.5
+        ang = math.radians(getattr(pad, 'rotation', 0.0) or 0.0)
+        ca, sa = math.cos(ang), math.sin(ang)
+        best_exit = -1e9
+        for (lx, ly) in (
+            (hx, 0.0), (-hx, 0.0), (0.0, hy), (0.0, -hy),
+            (hx, hy), (hx, -hy), (-hx, hy), (-hx, -hy),
+        ):
+            wx = cx + lx * ca - ly * sa
+            wy = cy + lx * sa + ly * ca
+            d_min = min(point_to_pad_distance(wx, wy, fp) for fp in near_foreign)
+            c_here = d_min - track_w * 0.5
+            if c_here > best_exit:
+                best_exit = c_here
+        # Also allow via-in-pad escape at pad center if multi-layer
+        if has_multi_layer and via_size > 0:
+            d_ctr = min(point_to_pad_distance(cx, cy, fp) for fp in near_foreign)
+            v_clr = d_ctr - via_size * 0.5
+            if v_clr > best_exit:
+                best_exit = v_clr
+        if tightest is None or best_exit < tightest:
+            tightest = best_exit
+    return tightest
+
+
 def _rescue_rungs(config, fine_grid, pcb_data, net_id):
     """The scoped retry ladder for one net (see module docstring)."""
     from plane_pad_tap import _clearance_ladder, fab_floor_clearance_track
@@ -638,6 +745,7 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id):
     # human-obvious path needs ~1.4M cumulative iterations at 0.025 --
     # found instantly once uncapped; 'no route' at 200k for years of runs).
     max_iters = max(config.max_iterations, defaults.RESCUE_MAX_ITERATIONS)
+    copper_layers = list(getattr(pcb_data.board_info, 'copper_layers', None) or config.layers)
     rungs = []
     # Rung 0: nominal geometry at the finer grid only. Skipped when the run
     # already routes at (or below) the rescue grid - identical to what failed.
@@ -693,6 +801,30 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id):
                              track_width=rescue_track, layer_widths={},
                              power_net_widths=power_widths,
                              max_iterations=max_iters))
+
+    # R2-4: prune mathematically-impossible clearance rungs where a bare SMD
+    # pad of `net_id` is flanked by static foreign pads tighter than the rung's
+    # clearance (always keeping at least the tightest clearance rung).
+    if len(rungs) > 1 and may_narrow():
+        _own_via_for_bound = config.net_via(net_id)[0]
+        _bound_cache = {}
+        pruned = []
+        for idx, rg in enumerate(rungs):
+            is_last_clr_rung = (idx == len(rungs) - 1)
+            if is_last_clr_rung:
+                pruned.append(rg)
+                continue
+            rg_w = min(rg.track_width, nominal_w)
+            bk = (round(rg_w, 4), round(_own_via_for_bound, 4))
+            if bk not in _bound_cache:
+                _bound_cache[bk] = _static_pad_escape_clearance_bound(
+                    pcb_data, net_id, rg_w, _own_via_for_bound, copper_layers)
+            bnd = _bound_cache[bk]
+            if bnd is not None and rg.clearance > bnd + 0.015:
+                continue
+            pruned.append(rg)
+        rungs = pruned
+
     # Via step-down rungs: the ladder above never shrinks the VIA, so a
     # trivially-closable cross-layer gap stays unroutable when the run's via
     # (e.g. 0.5/0.3) cannot drop inside a dense pin field -- the tail-triage
@@ -1426,7 +1558,9 @@ def rescue_failed_nets(state, single_ended_nets, net_clearances=None,
                     # #666: the cap move(s) this escape needs, queued only
                     # once the escape SHIPS (below the would-short guard).
                     _capmv666 = []
-                    if _fp is not None and len(_fp.pads) >= 12:
+                    from kicad_parser import detect_package_type as _dpt
+                    if (_fp is not None and len(_fp.pads) >= 12
+                            and _dpt(_fp) == 'BGA'):
                         try:
                             from bga_fanout import generate_bga_fanout
                             # Post-route: nothing will move a cap off a
