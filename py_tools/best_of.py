@@ -46,9 +46,12 @@ route at all.
 KRT_TOOL = {'scope': ['routing', 'combined'], 'kind': 'instrument'}
 
 import argparse
+import concurrent.futures
 import json
+import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -58,6 +61,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 ROUTE = os.path.join(ROOT, "py_router", "route.py")
 SCORE = os.path.join(HERE, "board_score.py")
+CYCLES = os.path.join(HERE, "check_cycles.py")
 
 # The default arms.
 #
@@ -117,8 +121,13 @@ SCORE = os.path.join(HERE, "board_score.py")
 # vias: interf_u_unrouted 199->89, interf_u_unrouted_placed 185->93,
 # sonde_u 16->0, flat_hierarchy 39->6, all at 0 blocking. tigard 154->163
 # (the one regression), so it is an ARM, not a default.
+# The 2L GND-preserving arm: higher via cost + 4x B.Cu penalty keeps signals
+# on F.Cu to preserve a continuous B.Cu ground plane on 2-layer boards. On 4L+
+# boards _expand_layer_costs normalizes it cleanly to uniform layer costs.
 DEFAULT_VARIANTS = ["default", "track=0.15", "via_cost=150",
-                    "layer_costs=1.0,1.0", "via_cost=2000",
+                    "layer_costs=1.0,1.0",
+                    "via_cost=320+layer_costs=1.0,4.0",
+                    "via_cost=2000",
                     "grid_step=0.05", "via_cost=2000+ordering=original",
                     "grid_step=0.05+clearance=0.15+track=0.15",
                     "via_cost=500+direction_preference_cost=100",
@@ -162,13 +171,147 @@ def _parse_variant(text):
     return [flag] + val.split(",")
 
 
-def _score(board):
-    """The blocking count from board_score, or None when it cannot grade.
+def _read_rule_floors(board):
+    """Read declared design-rule floors (clearance, track_width) from the
+    board's sibling .kicad_pro, returning a dict of positive floats."""
+    pro = os.path.splitext(board)[0] + ".kicad_pro"
+    if not os.path.isfile(pro):
+        return {}
+    try:
+        with open(pro, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return {}
+    out = {}
+    con = (data.get("board") or {}).get("design_settings", {}).get("rules", {}) or {}
+    for k in ("min_clearance", "min_track_width"):
+        v = con.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            out[k] = float(v)
+    ns = data.get("net_settings") or {}
+    for cls in (ns.get("classes") or []):
+        if cls.get("name") == "Default":
+            c = cls.get("clearance")
+            tw = cls.get("track_width")
+            if isinstance(c, (int, float)) and c > 0:
+                out["default_clearance"] = float(c)
+            if isinstance(tw, (int, float)) and tw > 0:
+                out["default_track_width"] = float(tw)
+            break
+    return out
 
-    board_score is the authoritative metric: its `blocking` is
-    unrouted + broken + drc + undersized + floorplan + ..., and `unrouted`
-    leads. check_connected's "Unrouted nets" header is NOT the same number
-    and must not be substituted here.
+
+def _rule_floor_relaxed(input_floors, out_board):
+    """Return 1 if the arm lowered any declared input clearance or track floor
+    by more than 1e-4 mm (e.g. a 0.15mm arm rewriting a 0.20mm board's
+    .kicad_pro), else 0."""
+    if not input_floors:
+        return 0
+    out_floors = _read_rule_floors(out_board)
+    for k, in_v in input_floors.items():
+        out_v = out_floors.get(k)
+        if out_v is not None and out_v < in_v - 1e-4:
+            return 1
+    return 0
+
+
+def _count_board_cycles(board):
+    """Authoritative independent copper loop count from check_cycles.py."""
+    try:
+        r = subprocess.run([sys.executable, CYCLES, board],
+                           capture_output=True, text=True, timeout=300)
+    except Exception:
+        return 0
+    for line in r.stdout.splitlines():
+        m = re.search(r"total independent loops:\s*(\d+)", line)
+        if m:
+            return int(m.group(1))
+    return 0
+
+
+def _extract_power_targets(board, route_args):
+    """Build {net_name: target_width_mm} from explicit --power-nets /
+    --power-nets-widths passthrough args plus wide netclasses in .kicad_pro."""
+    targets = {}
+    pro = os.path.splitext(board)[0] + ".kicad_pro"
+    if os.path.isfile(pro):
+        try:
+            with open(pro, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            ns = data.get("net_settings") or {}
+            cls_w = {c["name"]: float(c.get("track_width", 0.0) or 0.0)
+                     for c in (ns.get("classes") or []) if c.get("name")}
+            def_w = cls_w.get("Default", 0.2)
+            for pat in (ns.get("netclass_patterns") or []):
+                w = cls_w.get(pat.get("netclass", ""), 0.0)
+                nm = pat.get("pattern", "")
+                if nm and w > def_w + 0.02:
+                    targets[nm] = w
+        except Exception:
+            pass
+    if route_args:
+        p_nets = []
+        p_widths = []
+        i = 0
+        while i < len(route_args):
+            tok = route_args[i]
+            if tok == "--power-nets":
+                i += 1
+                while i < len(route_args) and not route_args[i].startswith("--"):
+                    p_nets.append(route_args[i])
+                    i += 1
+                continue
+            if tok == "--power-nets-widths":
+                i += 1
+                while i < len(route_args) and not route_args[i].startswith("--"):
+                    try:
+                        p_widths.append(float(route_args[i]))
+                    except ValueError:
+                        pass
+                    i += 1
+                continue
+            i += 1
+        for idx, nm in enumerate(p_nets):
+            if idx < len(p_widths):
+                targets[nm] = p_widths[idx]
+    return targets
+
+
+def _skinny_power_mm(board, power_targets):
+    """Length (mm) of unlocked, non-held copper on wide/power nets narrower
+    than target_width - 0.02 mm."""
+    if not power_targets:
+        return 0.0
+    try:
+        pr = os.path.join(ROOT, "py_router")
+        if pr not in sys.path:
+            sys.path.insert(0, pr)
+        from kicad_parser import parse_kicad_pcb, is_immutable_copper
+        pcb = parse_kicad_pcb(board)
+        id2n = {nid: n.name for nid, n in pcb.nets.items()}
+        skinny = 0.0
+        for s in pcb.segments:
+            if getattr(s, "graphic", False) or is_immutable_copper(s):
+                continue
+            tw = power_targets.get(id2n.get(s.net_id, ""))
+            if tw and s.width < tw - 0.02:
+                skinny += math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+        return round(skinny, 1)
+    except Exception:
+        return 0.0
+
+
+def _score(board, input_floors=None, power_targets=None):
+    """Quality-aware composite score tuple from board_score + cycle/power/floor
+    audits, or None when board_score cannot grade:
+
+        (blocking, rule_relaxed, cycles, skinny_power_mm, vias, copper_mm, segments)
+
+    Blocking always leads (correctness first). Next, arms that preserve the
+    input board's declared DRC floors beat arms that relaxed them (e.g. a
+    0.15mm arm rewriting a 0.20mm board's .kicad_pro). Remaining ties break by
+    closed copper cycles, skinny power-net length, vias, total copper length,
+    and segment count.
     """
     try:
         out = subprocess.run([sys.executable, SCORE, board],
@@ -181,12 +324,18 @@ def _score(board):
                 d = json.loads(line[len("SCORE_JSON="):])
             except Exception:
                 return None
-            # (blocking, vias). Blocking leads -- it is the correctness
-            # metric. Vias break ties: two arms that both route clean are
-            # not equal, and the one with fewer vias is the better board.
-            # Without this, interf_u_unrouted kept the 199-via arm over a
-            # 136-via arm because both graded 0 and the first listed won.
-            return (d.get("blocking"), (d.get("quality") or {}).get("vias", 0))
+            q = d.get("quality") or {}
+            blocking = d.get("blocking")
+            if blocking is None:
+                return None
+            relaxed = _rule_floor_relaxed(input_floors or {}, board)
+            cycles = _count_board_cycles(board)
+            skinny = _skinny_power_mm(board, power_targets or {})
+            vias = int(q.get("vias", 0) or 0)
+            copper_mm = round(float(q.get("copper_mm", 0.0) or 0.0), 1)
+            segments = int(q.get("segments", 0) or 0)
+            return (int(blocking), int(relaxed), int(cycles), float(skinny),
+                    vias, copper_mm, segments)
     return None
 
 
@@ -287,7 +436,23 @@ def _fanout_chain(board, workdir, timeout):
     return cleared
 
 
-def _route(board, flags, out_path, timeout):
+def _copy_siblings(src_board, dst_board, only_missing=False):
+    """Copy all canonical sibling files (copy_board.SIBLING_EXTS) beside a board."""
+    s_base = os.path.splitext(src_board)[0]
+    d_base = os.path.splitext(dst_board)[0]
+    for ext in _sibling_exts():
+        s_path = s_base + ext
+        d_path = d_base + ext
+        if not os.path.isfile(s_path):
+            continue
+        if only_missing and os.path.isfile(d_path):
+            continue
+        if os.path.abspath(s_path) == os.path.abspath(d_path):
+            continue
+        shutil.copyfile(s_path, d_path)
+
+
+def _route(board, flags, out_path, timeout, route_args=None):
     # route.py reads the .kicad_pro BESIDE ITS OUTPUT as the board's design
     # rules (route.py:9341-9349 carries the input's siblings to the output
     # only when the input HAS them). A stale project left at the output path
@@ -310,7 +475,7 @@ def _route(board, flags, out_path, timeout):
     # (6 layers) exits 1 with "got 2 value(s)", and the arm is silently
     # skipped. Expand a single-value layer_costs arm to the board's own
     # layer count so the arm means the same thing on every board.
-    flags = _expand_layer_costs(board, flags)
+    flags = _expand_layer_costs(board, list(route_args or ()) + list(flags))
     cmd = [sys.executable, ROUTE, board, "--output", out_path] + flags
     try:
         r = subprocess.run(cmd, capture_output=True, text=True,
@@ -319,7 +484,49 @@ def _route(board, flags, out_path, timeout):
         return False, "timeout"
     if r.returncode != 0 or not os.path.isfile(out_path):
         return False, f"exit {r.returncode}"
+    # Carry any siblings route.py does not rewrite (e.g. .kicad_dru,
+    # .design-brief.json) so board_score grades against the full spec (#441).
+    _copy_siblings(board, out_path, only_missing=True)
     return True, ""
+
+
+def _parse_route_args(raw_list):
+    out = []
+    for item in (raw_list or ()):
+        out.extend(shlex.split(item))
+    return out
+
+
+def _run_arm(idx, total, variant, board, tmp_root, timeout, route_args,
+             input_floors, power_targets):
+    """Run one arm in its own isolated temp directory (safe for --jobs N)."""
+    arm_dir = os.path.join(tmp_root, f"arm_{idx}")
+    os.makedirs(arm_dir, exist_ok=True)
+    staged_in = os.path.join(arm_dir, "in.kicad_pcb")
+    shutil.copyfile(board, staged_in)
+    _copy_siblings(board, staged_in)
+
+    src = staged_in
+    if variant == "fanout":
+        flags = []
+        src = _fanout_chain(staged_in, arm_dir, timeout)
+        if src is None:
+            print(f"[{idx+1}/{total}] {variant}: "
+                  f"no BGA or fanout chain failed, skipped", flush=True)
+            return (idx, None, variant, "", "no fanout")
+        _copy_siblings(staged_in, src, only_missing=True)
+    else:
+        flags = _parse_variant(variant)
+
+    out = os.path.join(arm_dir, "out.kicad_pcb")
+    print(f"[{idx+1}/{total}] {variant} ...", flush=True)
+    ok, why = _route(src, flags, out, timeout, route_args=route_args)
+    if not ok:
+        print(f"    {variant}: route failed ({why})", flush=True)
+        return (idx, None, variant, out, why)
+    score = _score(out, input_floors=input_floors, power_targets=power_targets)
+    print(f"    {variant}: score={score}", flush=True)
+    return (idx, score, variant, out, "")
 
 
 def main(argv=None):
@@ -328,83 +535,82 @@ def main(argv=None):
     ap.add_argument("board")
     ap.add_argument("--out", required=True, help="where to write the winner")
     ap.add_argument("--variants", nargs="+", default=DEFAULT_VARIANTS,
-                    help="key=value arms (default: track=0.3 track=0.15)")
+                    help="key=value arms (default: built-in portfolio)")
     ap.add_argument("--timeout", type=int, default=7200,
                     help="per-variant route timeout, seconds")
+    ap.add_argument("--jobs", "-j", type=int, default=1,
+                    help="number of variants to route in parallel (default: 1)")
+    ap.add_argument("--route-args", action="append", default=[],
+                    help="extra route.py flags forwarded to every arm (quoted string; repeatable)")
     ap.add_argument("--keep", metavar="DIR",
-                    help="keep every variant's board here for inspection")
+                    help="keep every variant's board + siblings here for inspection")
     args = ap.parse_args(argv)
 
     if not os.path.isfile(args.board):
         raise SystemExit(f"no such board: {args.board}")
+    if args.jobs < 1:
+        raise SystemExit("--jobs must be >= 1")
+
+    route_args = _parse_route_args(args.route_args)
+    input_floors = _read_rule_floors(args.board)
+    power_targets = _extract_power_targets(args.board, route_args)
 
     tmp = tempfile.mkdtemp(prefix="best_of_")
     results = []
     try:
-        for i, variant in enumerate(args.variants):
-            # "fanout" is not a route.py flag: it means "run the BGA fanout
-            # chain first, then route the fanned-out board with no flags".
-            # See _fanout_chain for why it is an arm and not a step.
-            src = args.board
-            if variant == "fanout":
-                flags = []
-                src = _fanout_chain(args.board, tmp, args.timeout)
-                if src is None:
-                    print(f"[{i+1}/{len(args.variants)}] {variant}: "
-                          f"no BGA or fanout chain failed, skipped")
-                    results.append((None, variant, "", "no fanout"))
-                    continue
-            else:
-                flags = _parse_variant(variant)
-            out = os.path.join(tmp, f"v{i}.kicad_pcb")
-            print(f"[{i+1}/{len(args.variants)}] {variant} ...", flush=True)
-            ok, why = _route(src, flags, out, args.timeout)
-            if not ok:
-                print(f"    {variant}: route failed ({why})")
-                results.append((None, variant, out, why))
-                continue
-            score = _score(out)
-            print(f"    {variant}: blocking={score}")
-            results.append((score, variant, out, ""))
+        total = len(args.variants)
+        if args.jobs == 1 or total <= 1:
+            raw_results = [
+                _run_arm(i, total, v, args.board, tmp, args.timeout,
+                         route_args, input_floors, power_targets)
+                for i, v in enumerate(args.variants)
+            ]
+        else:
+            raw_results = []
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+                futs = [
+                    ex.submit(_run_arm, i, total, v, args.board, tmp,
+                              args.timeout, route_args, input_floors,
+                              power_targets)
+                    for i, v in enumerate(args.variants)
+                ]
+                for fut in concurrent.futures.as_completed(futs):
+                    raw_results.append(fut.result())
+            raw_results.sort(key=lambda r: r[0])
 
+        results = [(r[1], r[2], r[3], r[4]) for r in raw_results]
         graded = [r for r in results if r[0] is not None]
         if not graded:
             print("no variant produced a gradeable board", file=sys.stderr)
             return 1
 
-        # Lowest blocking wins; ties keep the EARLIER variant, so the
+        # Lowest composite score wins; ties keep the EARLIER variant, so the
         # default arm (listed first) is the tie-breaker and a run whose
         # variants are equal reproduces the plain route exactly.
         best = min(graded, key=lambda r: (r[0], args.variants.index(r[1])))
         # Write ATOMICALLY: copy to a temp name beside the destination, then
         # rename. A plain copyfile leaves a partially-written .kicad_pcb at
-        # the destination if the process is killed mid-copy (a 3600s timeout
-        # on a large board does exactly that), and a grader run against that
-        # half-file reports FAIL -- indistinguishable from a routing failure.
-        # flat_hierarchy reported FAIL in the round-172 sweep and scores 0/0
-        # when graded afterwards.
+        # the destination if the process is killed mid-copy.
+        out_dir = os.path.dirname(os.path.abspath(args.out))
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
         _tmp_out = args.out + ".partial"
         shutil.copyfile(best[2], _tmp_out)
         os.replace(_tmp_out, args.out)
-        # route.py writes a SIBLING .kicad_pro beside its output, and
-        # board_score grades against that project's clearance. Copying only
-        # the .kicad_pcb left the winner without its project: tigard graded
-        # blocking=0 in the temp dir and 719 at the destination, because the
-        # destination had no .kicad_pro and the grader fell back to a
-        # different clearance. The project is part of the result.
-        _src_pro = os.path.splitext(best[2])[0] + ".kicad_pro"
-        if os.path.isfile(_src_pro):
-            shutil.copyfile(_src_pro,
-                            os.path.splitext(args.out)[0] + ".kicad_pro")
-        print(f"winner: {best[1]} (blocking={best[0]}) -> {args.out}")
+        # Copy ALL canonical sibling files (copy_board.SIBLING_EXTS: .kicad_pro,
+        # .kicad_dru, .kicad_prl, .design-brief.json) so the winner ships with
+        # its full DRC floor, custom rules, and brief (#441).
+        _copy_siblings(best[2], args.out)
+        print(f"winner: {best[1]} (score={best[0]}) -> {args.out}")
 
         if args.keep:
             os.makedirs(args.keep, exist_ok=True)
             for score, variant, path, _ in results:
-                if os.path.isfile(path):
-                    dst = os.path.join(args.keep,
-                                       variant.replace("=", "_") + ".kicad_pcb")
+                if path and os.path.isfile(path):
+                    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", variant)
+                    dst = os.path.join(args.keep, safe_name + ".kicad_pcb")
                     shutil.copyfile(path, dst)
+                    _copy_siblings(path, dst)
         return 0
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
