@@ -179,40 +179,41 @@ def _angle_between(a1, a2):
 
 
 def _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w,
-                clearance, net_clearances=None):
+                clearance, net_clearances=None, config=None):
     """Exact clearance check for a candidate segment against foreign copper,
     mirroring single_ended_routing's clears() kernels.
 
-    ``net_clearances`` (#436): the per-net netclass map. Without it the kernels
-    grade every foreign pad/segment/via at the GLOBAL clearance, so a re-bend
-    that is legal at 0.2mm but illegal at a 0.4mm netclass clearance ships as a
-    real DRC violation (flat_hierarchy: VCC_PIC re-bent to 0.325mm from a VCC
-    pad whose class demands 0.4mm)."""
+    ``net_clearances`` (#436 / R2-2): honors BOTH the moving net's own netclass
+    clearance (plus per-layer .kicad_dru clearance when ``config`` is passed)
+    AND every foreign object's netclass clearance (pairwise max)."""
     from single_ended_routing import (_seg_foreign_pad_dist,
                                       _seg_foreign_seg_dist,
                                       _seg_foreign_via_dist,
                                       _seg_foreign_hole_dist,
                                       _scan_window)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
-    npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE)
-    win = _scan_window(pcb_data, clearance + w / 2.0)
+    eff = max(clearance, net_clearances.get(net_id, clearance)) if net_clearances else clearance
+    if config is not None and hasattr(config, 'layer_clearance'):
+        eff = config.layer_clearance(layer, eff)
+    npth_clr = max(eff, NPTH_TO_TRACK_CLEARANCE)
+    win = _scan_window(pcb_data, eff + w / 2.0)
     pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                               base_clearance=clearance,
+                               base_clearance=eff,
                                net_clearances=net_clearances,
                                window=win)
-    if pd < clearance + w / 2.0 - 1e-4:
+    if pd < eff + w / 2.0 - 1e-4:
         return False
     sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
-                               base_clearance=clearance,
+                               base_clearance=eff,
                                window=win)
-    if sd < clearance + w / 2.0 - 1e-4:
+    if sd < eff + w / 2.0 - 1e-4:
         return False
     vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
-                               base_clearance=clearance,
+                               base_clearance=eff,
                                window=win)
-    if vd < clearance + w / 2.0 - 1e-4:
+    if vd < eff + w / 2.0 - 1e-4:
         return False
     hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
                                 window=_scan_window(pcb_data, npth_clr + w / 2.0))

@@ -268,14 +268,18 @@ def beautify_stub_repair(pcb_data,
 
     def clears(nid, x1, y1, x2, y2, layer, w):
         try:
+            _nc = getattr(pcb_data, '_beautify_nc', None)
+            _base = max(clr, _nc.get(nid, clr)) if _nc else clr
+            if config is not None and hasattr(config, 'layer_clearance'):
+                _base = config.layer_clearance(layer, _base)
             return _seg_clears_prefiltered(
                 pcb_data, nid, x1, y1, x2, y2, layer, w,
-                clr,
+                _base,
                 field=None,
                 keepout_areas=keepout_areas,
                 edge_geom=edge_geom,
-                edge_clr=edge_clr,
-                net_clearances=getattr(pcb_data, '_beautify_nc', None))
+                edge_clr=max(edge_clr, _base),
+                net_clearances=_nc)
         except Exception:
             return False
 

@@ -159,11 +159,38 @@ def test_axial_entry_and_wrong_layer_untouched():
     print("  PASS: clean axial entry and wrong-layer segment untouched")
 
 
+def test_cross_class_own_net_clearance():
+    """R2-2 regression guard: a Wide net (0.40mm clearance) tested against a
+    Default net (0.20mm) via must be graded at 0.40mm, not 0.20mm."""
+    from kicad_parser import Via
+    from beautify import _seg_clears
+    from beautify_jog import _seg_clears_prefiltered
+    p1 = _pad('U1', '1', 0.0, 0.0, 1, sx=0.6, sy=0.6)
+    p2 = _pad('U2', '1', 10.0, 10.0, 2, sx=0.6, sy=0.6)
+    # Foreign Default-class via (net 2, size=0.8 -> r=0.4) at (5.0, 0.85)
+    # Candidate Wide-class seg (net 1, w=0.2 -> hw=0.1) along y=0 has edge gap:
+    #   0.85 - 0.4 - 0.1 = 0.35mm (> 0.20mm Default, < 0.40mm Wide!)
+    v_foreign = Via(x=5.0, y=0.85, size=0.8, drill=0.4, layers=['F.Cu', 'B.Cu'], net_id=2)
+    pcb = _pcb([], [p1, p2])
+    pcb.vias = [v_foreign]
+    nc = {1: 0.40, 2: 0.20}
+    assert not _seg_clears(pcb, 1, 0.0, 0.0, 10.0, 0.0, 'F.Cu', 0.2, 0.20, net_clearances=nc), \
+        "_seg_clears must reject Wide-net 0.35mm gap against Default via"
+    assert not _seg_clears_prefiltered(pcb, 1, 0.0, 0.0, 10.0, 0.0, 'F.Cu', 0.2, 0.20, net_clearances=nc), \
+        "_seg_clears_prefiltered must reject Wide-net 0.35mm gap against Default via"
+    # Moving the via to y=0.95 gives 0.45mm gap -> both must accept
+    v_foreign.y = 0.95
+    assert _seg_clears(pcb, 1, 0.0, 0.0, 10.0, 0.0, 'F.Cu', 0.2, 0.20, net_clearances=nc)
+    assert _seg_clears_prefiltered(pcb, 1, 0.0, 0.0, 10.0, 0.0, 'F.Cu', 0.2, 0.20, net_clearances=nc)
+    print("  PASS: cross-class moving-net clearance enforced across beautify kernels")
+
+
 def main():
     test_offgrid_pad_gets_exact_octolinear_rebend()
     test_keepout_and_locked_guards()
     test_same_net_crossing_guard()
     test_axial_entry_and_wrong_layer_untouched()
+    test_cross_class_own_net_clearance()
     print("ALL PASS")
     return 0
 

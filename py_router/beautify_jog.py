@@ -131,28 +131,32 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
                                       _seg_foreign_hole_dist,
                                       _scan_window)
     from routing_defaults import NPTH_TO_TRACK_CLEARANCE
-    npth_clr = max(clearance, NPTH_TO_TRACK_CLEARANCE)
-    win = _scan_window(pcb_data, clearance + w / 2.0)
+    # R2-2: honor the moving net's OWN netclass clearance as the floor, not just
+    # foreign nets' excess over global clearance (fixes Wide 0.40mm net moving
+    # within 0.35mm of a Default 0.20mm via on flat_hierarchy).
+    eff = max(clearance, net_clearances.get(net_id, clearance)) if net_clearances else clearance
+    npth_clr = max(eff, NPTH_TO_TRACK_CLEARANCE)
+    win = _scan_window(pcb_data, eff + w / 2.0)
     if field is not None:
         from clearance_field import field_lower_bound
-        req = clearance + w / 2.0 - 1e-4
+        req = eff + w / 2.0 - 1e-4
         bnd = field_lower_bound(field, x1, y1, x2, y2)
         if bnd is not None and bnd >= req:
             return True
     pd = _seg_foreign_pad_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
-                               base_clearance=clearance,
+                               base_clearance=eff,
                                net_clearances=net_clearances, window=win)
-    if pd < clearance + w / 2.0 - 1e-4:
+    if pd < eff + w / 2.0 - 1e-4:
         return False
     sd = _seg_foreign_seg_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
-                               base_clearance=clearance, window=win)
-    if sd < clearance + w / 2.0 - 1e-4:
+                               base_clearance=eff, window=win)
+    if sd < eff + w / 2.0 - 1e-4:
         return False
     vd = _seg_foreign_via_dist(pcb_data, net_id, x1, y1, x2, y2, layer,
                                net_clearances=net_clearances,
-                               base_clearance=clearance, window=win)
-    if vd < clearance + w / 2.0 - 1e-4:
+                               base_clearance=eff, window=win)
+    if vd < eff + w / 2.0 - 1e-4:
         return False
     hd = _seg_foreign_hole_dist(pcb_data, net_id, x1, y1, x2, y2,
                                 window=_scan_window(pcb_data, npth_clr + w / 2.0))
@@ -167,7 +171,7 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
                            y2,
                            layer,
                            w,
-                           clearance):
+                           eff):
         return False
     if edge_geom is not None and edge_clr is not None:
         rings_, outer_, cutouts_, bounds_ = edge_geom
@@ -175,7 +179,7 @@ def _seg_clears_prefiltered(pcb_data, net_id, x1, y1, x2, y2, layer, w,
                             outer_,
                             cutouts_,
                             bounds_,
-                            edge_clr,
+                            max(edge_clr, eff),
                             x1,
                             y1,
                             x2,
@@ -507,11 +511,11 @@ def beautify_jog_consolidation(pcb_data, config=None, scope_net_ids=None,
             continue
         widths = [s.width for s in segs]
         w = max(widths) if widths else 0.25
-        # #498: honor per-layer .kicad_dru clearance rules (replacement, may be
-        # tighter than clr) so re-embedded copper grades clean at the rule.
-        layer_clr = clr
+        # #498 / R2-2: honor both moving net's class clearance and per-layer .kicad_dru rules
+        _nc_map = getattr(pcb_data, '_beautify_nc', None)
+        layer_clr = max(clr, _nc_map.get(nid, clr)) if _nc_map else clr
         if config is not None and hasattr(config, 'layer_clearance'):
-            layer_clr = config.layer_clearance(layer, clr)
+            layer_clr = config.layer_clearance(layer, layer_clr)
         net_segs_all = [s for s in pcb_data.segments if s.net_id == nid]
         vias = [v for v in pcb_data.vias if v.net_id == nid]
         pads = pcb_data.pads_by_net.get(nid, [])
@@ -765,10 +769,11 @@ def beautify_pad_entry_redo(pcb_data, config=None, scope_net_ids=None,
             # window: last up-to-3 segments ending at E within ~4mm of pad center
             w = max((s.width for s in best_csegs), default=0.2)
             layer = best_csegs[0].layer
-            # #498: honor per-layer .kicad_dru clearance rules.
-            layer_clr = clr
+            # #498 / R2-2: honor both moving net's class clearance and per-layer .kicad_dru rules.
+            _nc_map = getattr(pcb_data, '_beautify_nc', None)
+            layer_clr = max(clr, _nc_map.get(nid, clr)) if _nc_map else clr
             if config is not None and hasattr(config, 'layer_clearance'):
-                layer_clr = config.layer_clearance(layer, clr)
+                layer_clr = config.layer_clearance(layer, layer_clr)
             # build polyline of chain; find index of E vertex
             poly = best_poly
             n = len(poly)

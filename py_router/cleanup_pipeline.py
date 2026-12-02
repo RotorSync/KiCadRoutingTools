@@ -753,6 +753,27 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
                   f"{_rw_stats.get('full_mm', 0.0):.1f} mm at full width) "
                   f"across {_rw_nets} net(s)")
 
+    # Post-beautify / post-smooth via nudge (R2-2): smoothing, beautify, or
+    # wide-net restoration can bring copper slightly inside a neighbouring
+    # via's cross-class clearance envelope. A fast final via-nudge (~0.05s)
+    # shifts any grazing via by its sub-grid shortfall before soft-joint close.
+    if via_nudge and (counts.get('smoothed_segs', 0)
+                      or counts.get('beautify_added', 0)
+                      or counts.get('wide_restored_segs', 0)):
+        _prog("post-beautify via nudge")
+        _vn2_moved, _vn2_nets, _ = nudge_grazing_vias(
+            results, pcb_data, scope_net_ids, clearance=config.clearance,
+            hole_to_hole=config.hole_to_hole_clearance,
+            max_shift=config.grid_step,
+            net_clearances=_nc, board_edge_clearance=_bec,
+            same_net_pad_clearance=getattr(config, 'same_net_pad_clearance',
+                                           -1.0))
+        if _vn2_moved:
+            counts['vias_nudged'] = counts.get('vias_nudged', 0) + _vn2_moved
+            _trace('via_nudge_post')
+            print(f"{label}Post-beautify via nudge: moved {_vn2_moved} grazing "
+                  f"via(s) on {_vn2_nets} net(s)")
+
     # FINAL copper step (#319 ordering): nothing below may remove copper.
     # KICAD_NO_SOFT_JOINT_BRIDGE=1 is an A/B ablation knob (like
     # PRUNE_CONN_VERIFY / KICAD_BOARD_LEDGER): it isolates close's contribution
