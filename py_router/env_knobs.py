@@ -334,6 +334,11 @@ def refresh() -> None:
     # Tri-state like KICAD_SMOOTH_ROUTE: '' = front default (follows smooth),
     # '1' forces on, '0' forces off.
     g['HOP_ELIM'] = _s('KICAD_HOP_ELIM', '')
+    # Post-route piecewise wide-net trunk restoration (cleanup_pipeline pass 9d):
+    # restores full/stepped target net width on clear pieces of narrowed wide or
+    # power nets using exact clearance kernels. Tri-state: '' = front default
+    # (ON for signal routing), '1' forces on, '0' forces off.
+    g['RESTORE_WIDE_WIDTHS'] = _s('KICAD_RESTORE_WIDE_WIDTHS', '')
     # Beautification pass 1 (cleanup_pipeline pass 9c): professional
     # hand-routing look -- PASS A trims genuinely-dangling copper back to the
     # last real junction, PASS B re-bends acute/odd-angle pad entries to enter

@@ -49,6 +49,7 @@ from pcb_modification import (
     trim_dangles_past_body_anchor,
     neck_wide_segments_grazing_pads,
     eliminate_redundant_layer_hops,
+    restore_wide_net_widths,
     smooth_octolinear_chains,
     close_soft_joints,
     merge_collinear_segments,
@@ -689,6 +690,33 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
             _trace('beautify')
             print(f"{label}Beautify: trimmed {len(_b_removed)} dangling "
                   f"segment(s), re-bent {len(_b_added)//2} pad entry/ies")
+
+    # Piecewise wide-net trunk width restoration (9d, #193 #2): restores full or
+    # stepped target class/power width on every clear 0.5mm piece of escalated
+    # or necked-down wide nets using exact clearance kernels. Runs after smooth
+    # + beautify and before close_soft_joints / merge_collinear_segments.
+    _rw_env = (env_knobs.RESTORE_WIDE_WIDTHS or '').strip().lower()
+    if _rw_env == '':
+        _rw_on = smooth and not getattr(config, 'guide_corridor_enabled', False)
+    else:
+        _rw_on = _rw_env in ('1', 'true', 'on')
+    if _rw_on:
+        _prog("wide-net width restoration")
+        _rw_segs, _rw_nets, _rw_strip, _rw_added, _rw_stats = restore_wide_net_widths(
+            results, pcb_data, _sub_scope, clearance=config.clearance,
+            keep_input_copper=keep_input_copper,
+            net_clearances=_nc, board_edge_clearance=_bec,
+            config=config,
+            skip_net_ids=_smooth_skip_net_ids(pcb_data))
+        counts['wide_restored_segs'] = _rw_segs
+        counts['wide_restored_mm'] = _rw_stats.get('widened_mm', 0.0)
+        _trace('restore_wide')
+        strip.extend(_rw_strip)
+        if _rw_segs:
+            print(f"{label}Wide-net restore: widened {_rw_segs} segment(s) "
+                  f"({_rw_stats.get('widened_mm', 0.0):.1f} mm, "
+                  f"{_rw_stats.get('full_mm', 0.0):.1f} mm at full width) "
+                  f"across {_rw_nets} net(s)")
 
     # FINAL copper step (#319 ordering): nothing below may remove copper.
     # KICAD_NO_SOFT_JOINT_BRIDGE=1 is an A/B ablation knob (like

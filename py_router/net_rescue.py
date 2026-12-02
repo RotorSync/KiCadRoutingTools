@@ -2011,11 +2011,14 @@ def _escalation_ladder(config, pcb_data, net_id):
     m = len(via_rungs)
     n = 3 if (width_travel and m) else (2 if width_travel else m)
     max_iters = max(config.max_iterations, defaults.RESCUE_MAX_ITERATIONS)
-    # The marched width must actually APPLY to this net: clear every per-net
-    # width override that outranks track_width in get_net_track_width (other
-    # nets keep theirs -- they are priced as obstacles at their own widths).
+    # The marched width must actually APPLY to this net: clear per-net width
+    # overrides that outrank track_width in get_net_track_width. Mirror #1033
+    # (_rescue_rungs): when power_tap_neckdown is enabled, keep power_net_widths
+    # so the router attempts full wide trunks and necks down only where pinched
+    # instead of collapsing the entire net to w_floor.
     power_widths = dict(config.power_net_widths)
-    power_widths.pop(net_id, None)
+    if not getattr(config, 'power_tap_neckdown', True):
+        power_widths.pop(net_id, None)
     net_layer_widths = dict(config.net_layer_widths or {})
     net_layer_widths.pop(net_id, None)
     net_track_widths = dict(config.net_track_widths or {})

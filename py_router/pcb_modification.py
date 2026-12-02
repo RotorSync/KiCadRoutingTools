@@ -3555,37 +3555,98 @@ def neck_wide_segments_grazing_pads(results, pcb_data, config) -> int:
             return config.clearance
         return max(config.clearance, nc.get(nid, config.clearance))
     necked = 0
+    pcb_segs_list = getattr(pcb_data, 'segments', None)
+    pcb_replaced = {}  # id(old_seg) -> list of new segments
+
+    def _pad_grazes(s_test, layer_pads, own_clr):
+        for pad in layer_pads:
+            if pad.net_id == s_test.net_id or pad.net_id == 0:
+                continue
+            clr = config.pad_override_clearance(max(own_clr, _own(pad.net_id)), pad)
+            d = _pt_seg_dist(pad.global_x, pad.global_y,
+                             s_test.start_x, s_test.start_y, s_test.end_x, s_test.end_y)
+            if (not getattr(pad, 'polygons', None)
+                    and d - math.hypot(pad.size_x, pad.size_y) / 2.0
+                    - s_test.width / 2.0 >= clr):
+                continue
+            if (check_pad_segment_overlap(pad, s_test, clr, config.layers, 0.0)[0]
+                    and not check_pad_segment_overlap(
+                        pad, replace(s_test, width=default_w), clr,
+                        config.layers, 0.0)[0]):
+                return True
+        return False
+
     for r in results:
-        for seg in r.get('new_segments', []):
+        new_segs = r.get('new_segments', [])
+        if not new_segs:
+            continue
+        rebuilt = None
+        for idx, seg in enumerate(new_segs):
+            if _locked(seg):
+                if rebuilt is not None:
+                    rebuilt.append(seg)
+                continue
             default_w = config.get_track_width(seg.layer)
             if seg.width <= default_w + 1e-9:
+                if rebuilt is not None:
+                    rebuilt.append(seg)
                 continue
             own = _own(seg.net_id)
-            for pad in pads_by_layer.get(seg.layer, []):
-                if pad.net_id == seg.net_id or pad.net_id == 0:
-                    continue
-                clr = config.pad_override_clearance(max(own, _own(pad.net_id)), pad)
-                d = _pt_seg_dist(pad.global_x, pad.global_y,
-                                 seg.start_x, seg.start_y, seg.end_x, seg.end_y)
-                # Cheap REJECT on the CIRCUMSCRIBED circle, which contains every
-                # rect/roundrect/oval pad at any rotation -- max(size)/2 does not
-                # reach a rect's corners, so it rejected real corner grazes.
-                # Custom-polygon copper can extend past size_x/size_y, so it
-                # always goes exact.
-                if (not getattr(pad, 'polygons', None)
-                        and d - math.hypot(pad.size_x, pad.size_y) / 2.0
-                        - seg.width / 2.0 >= clr):
-                    continue
-                # Decide on the exact copper check_drc grades (rect/roundrect/
-                # oval/custom polygon, rect_rotation). The circle alone necked
-                # legal traces beside elongated pads and missed real grazes.
-                if (check_pad_segment_overlap(pad, seg, clr, config.layers, 0.0)[0]
-                        and not check_pad_segment_overlap(
-                            pad, replace(seg, width=default_w), clr,
-                            config.layers, 0.0)[0]):
-                    seg.width = default_w
+            layer_pads = pads_by_layer.get(seg.layer, [])
+            if not _pad_grazes(seg, layer_pads, own):
+                if rebuilt is not None:
+                    rebuilt.append(seg)
+                continue
+            seg_len = math.hypot(seg.end_x - seg.start_x, seg.end_y - seg.start_y)
+            if seg_len > 1.5 and pcb_segs_list is not None:
+                # Split locally (0.5mm pieces) so only the grazing portion necks
+                # down while the clear trunk preserves its full wide width (#193 #2).
+                n_pcs = max(2, int(math.ceil(seg_len / 0.5)))
+                dx = (seg.end_x - seg.start_x) / n_pcs
+                dy = (seg.end_y - seg.start_y) / n_pcs
+                pts = [(seg.start_x + dx * k, seg.start_y + dy * k) for k in range(n_pcs)]
+                pts.append((seg.end_x, seg.end_y))
+                widths = []
+                for k in range(n_pcs):
+                    pc = Segment(start_x=pts[k][0], start_y=pts[k][1],
+                                 end_x=pts[k + 1][0], end_y=pts[k + 1][1],
+                                 width=seg.width, layer=seg.layer, net_id=seg.net_id)
+                    widths.append(default_w if _pad_grazes(pc, layer_pads, own) else seg.width)
+                if any(w > default_w + 1e-9 for w in widths) and any(w <= default_w + 1e-9 for w in widths):
+                    merged = []
+                    i = 0
+                    while i < n_pcs:
+                        j = i
+                        while j < n_pcs and abs(widths[j] - widths[i]) < 1e-9:
+                            j += 1
+                        merged.append(Segment(start_x=pts[i][0], start_y=pts[i][1],
+                                              end_x=pts[j][0], end_y=pts[j][1],
+                                              width=widths[i], layer=seg.layer, net_id=seg.net_id))
+                        i = j
+                    if rebuilt is None:
+                        rebuilt = list(new_segs[:idx])
+                    rebuilt.extend(merged)
+                    pcb_replaced[id(seg)] = merged
                     necked += 1
-                    break
+                    continue
+            seg.width = default_w
+            necked += 1
+            if rebuilt is not None:
+                rebuilt.append(seg)
+        if rebuilt is not None:
+            r['new_segments'] = rebuilt
+    if pcb_replaced and pcb_segs_list is not None:
+        new_pcb_segs = []
+        for s in pcb_segs_list:
+            repl = pcb_replaced.get(id(s))
+            if repl is not None:
+                new_pcb_segs.extend(repl)
+            else:
+                new_pcb_segs.append(s)
+        pcb_data.segments = new_pcb_segs
+        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        bump_copper_epoch(pcb_data)
     return necked
 
 
@@ -5902,14 +5963,17 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                 )
                 if not cs_ends_near_anchor:
                     return False
-                # Also reject collinear overlap or interior crossing
+                # Also reject collinear/fold-back overlap (in either direction)
+                # or interior crossing away from an anchor.
+                mid_cs_x = 0.5 * (cs.start_x + cs.end_x)
+                mid_cs_y = 0.5 * (cs.start_y + cs.end_y)
+                mid_ds_x = 0.5 * (ds.start_x + ds.end_x)
+                mid_ds_y = 0.5 * (ds.start_y + ds.end_y)
+                if (_pt_seg(mid_cs_x, mid_cs_y, ds.start_x, ds.start_y, ds.end_x, ds.end_y) <= tol
+                        or _pt_seg(mid_ds_x, mid_ds_y, cs.start_x, cs.start_y, cs.end_x, cs.end_y) <= tol):
+                    return False
                 if segments_intersect(cs.start_x, cs.start_y, cs.end_x, cs.end_y,
                                       ds.start_x, ds.start_y, ds.end_x, ds.end_y):
-                    # Check if the only intersection is at an anchor endpoint
-                    mid_x = 0.5 * (cs.start_x + cs.end_x)
-                    mid_y = 0.5 * (cs.start_y + cs.end_y)
-                    if _pt_seg(mid_x, mid_y, ds.start_x, ds.start_y, ds.end_x, ds.end_y) <= tol:
-                        return False
                     xp = _seg_cross_point(cs.start_x, cs.start_y, cs.end_x, cs.end_y,
                                           ds.start_x, ds.start_y, ds.end_x, ds.end_y)
                     if xp is not None:
@@ -5930,6 +5994,56 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
             if min(len(sup), 2) < min(b, 2):
                 return False
         return True
+
+    def _dangling_end_count(segs_list, vias_list, pads_list):
+        """Count degree-1 segment endpoints not anchored to a pad, via, or
+        same-layer T-junction (mirrors StrictRemovalModel._is_dangle)."""
+        from connectivity import endpoint_reaches_pad, lands_on_interior
+        deg = defaultdict(list)
+        for idx, s in enumerate(segs_list):
+            if getattr(s, 'graphic', False):
+                continue
+            deg[_rk_node(s.layer, s.start_x, s.start_y)].append((idx, s.start_x, s.start_y))
+            deg[_rk_node(s.layer, s.end_x, s.end_y)].append((idx, s.end_x, s.end_y))
+        dangles = 0
+        for _nk, hits in deg.items():
+            if len(hits) != 1:
+                continue
+            idx, x, y = hits[0]
+            s = segs_list[idx]
+            half = (s.width or 0.0) / 2.0
+            anchored = False
+            for v in vias_list:
+                if math.hypot(x - v.x, y - v.y) < (getattr(v, 'size', 0.6) or 0.6) / 2.0 + half:
+                    anchored = True
+                    break
+            if not anchored:
+                for p in pads_list:
+                    if endpoint_reaches_pad(x, y, half, (s.layer,), p, unflashed_hole_only=True):
+                        anchored = True
+                        break
+            if not anchored:
+                ends = ((s.start_x, s.start_y), (s.end_x, s.end_y))
+                for k, o in enumerate(segs_list):
+                    if k == idx or o.layer != s.layer:
+                        continue
+                    if any((abs(o.start_x - ax) < tol and abs(o.start_y - ay) < tol) or
+                           (abs(o.end_x - ax) < tol and abs(o.end_y - ay) < tol)
+                           for ax, ay in ends):
+                        continue
+                    dx, dy = o.end_x - o.start_x, o.end_y - o.start_y
+                    L2 = dx * dx + dy * dy
+                    if L2 < 1e-9:
+                        continue
+                    t = ((x - o.start_x) * dx + (y - o.start_y) * dy) / L2
+                    if not lands_on_interior(t, L2, tol):
+                        continue
+                    if math.hypot(x - (o.start_x + t * dx), y - (o.start_y + t * dy)) < max(tol, (o.width or 0.0) / 2.0 + 0.025):
+                        anchored = True
+                        break
+            if not anchored:
+                dangles += 1
+        return dangles
 
     for _round in range(max_rounds):
         round_progress = False
@@ -6202,11 +6316,12 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                     base_conn = None
                     base_soft = None
                     base_sup = None
+                    base_dangles = None
                     comp_ids = {id(s) for s in comp}
                     vt_ids = {id(v) for v in v_touch}
 
                     def _try_candidate(cand):
-                        nonlocal base_conn, base_soft, base_sup
+                        nonlocal base_conn, base_soft, base_sup, base_dangles
                         cand_len = sum(_seg_len(x) for x in cand)
                         if not _cost_accepts(L_src, L_dst, cand_len, old_len, n_vias_saved):
                             return False
@@ -6224,6 +6339,7 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                             if base_conn.get('connected') is False:
                                 return False
                             base_soft = _soft_joint_pairs(net_segs, net_vias, net_pads)
+                            base_dangles = _dangling_end_count(net_segs, net_vias, net_pads)
                             base_sup = {}
                             for vv in net_vias:
                                 if id(vv) in vt_ids:
@@ -6242,6 +6358,8 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
                                 and len(after_conn.get('disconnected_pads') or []) <= len(base_conn.get('disconnected_pads') or [])):
                             return False
                         if _soft_joint_pairs(trial_segs, trial_vias, net_pads) - base_soft:
+                            return False
+                        if _dangling_end_count(trial_segs, trial_vias, net_pads) > base_dangles:
                             return False
                         if not _via_support_ok(trial_segs, trial_vias, net_pads, base_sup):
                             return False
@@ -6334,6 +6452,250 @@ def eliminate_redundant_layer_hops(results, pcb_data: PCBData, scope_net_ids=Non
         'saved_bcu_mm': round(saved_bcu_mm, 2),
     }
     return hops_total, vias_total, orig_segs_to_remove, orig_vias_to_remove, added_all, stats
+
+
+def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
+                            clearance: float = 0.1,
+                            keep_input_copper: bool = False,
+                            net_clearances=None,
+                            board_edge_clearance: float = 0.0,
+                            config=None,
+                            skip_net_ids=None,
+                            piece_mm: float = 0.5):
+    """Piecewise exact-geometry restoration of wide/power net track widths (#193 #2).
+
+    When a wide or power net necks down during routing or escalates in
+    terminal_geometry_escalation, long clear sections of its trunk often remain
+    stuck at the narrow floor width even though full width clears on the final
+    board. For each unlocked, non-graphic, non-protected segment narrower than
+    ``config.get_net_track_width(net_id, seg.layer)``, this pass tests the
+    exact clearance kernels (pairwise netclass, .kicad_dru layer & track rules,
+    NPTH/per-hole floor, board edge + NPTH slots, keepouts) with a small safety
+    guard (+0.005mm per side):
+      * If the whole segment clears at full target width, widen in place.
+      * Otherwise split into ``piece_mm`` (~0.5mm) chunks, pick the widest
+        clearing width from a stepped ladder (full -> intermediate -> current),
+        and merge consecutive equal-width chunks.
+
+    Widest-target nets are processed first, invalidating the foreign-segment
+    cache after each net so neighbouring nets never widen into each other.
+
+    Returns (segments_widened, nets_widened, original_segments_to_remove,
+             added_segments, stats)."""
+    if config is None or not hasattr(config, 'get_net_track_width'):
+        return 0, 0, [], [], {'widened_mm': 0.0, 'full_mm': 0.0, 'nets': 0}
+
+    from collections import defaultdict
+    from kicad_parser import pour_zones
+
+    clears = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=clearance, net_clearances=net_clearances,
+        board_edge_clearance=board_edge_clearance, config=config)
+
+    routed_seg_ids = set()
+    for r in (results or ()):
+        for s in r.get('new_segments') or []:
+            routed_seg_ids.add(id(s))
+
+    skip_set = set(skip_net_ids or ())
+    # Never alter impedance-controlled or coplanar nets (exact width is spec)
+    imp_nets = set(getattr(config, 'net_layer_widths', None) or ())
+    imp_nets |= set(getattr(config, 'coplanar_net_ids', None) or ())
+    skip_set |= imp_nets
+
+    # Gather candidate nets that actually have a wide target above current segs
+    segs_by_net = defaultdict(list)
+    for s in pcb_data.segments:
+        if scope_net_ids is not None and s.net_id not in scope_net_ids:
+            continue
+        if s.net_id == 0 or s.net_id in skip_set:
+            continue
+        if getattr(s, 'graphic', False) or _locked(s):
+            continue
+        if keep_input_copper and id(s) not in routed_seg_ids:
+            continue
+        tw = config.get_net_track_width(s.net_id, s.layer)
+        if s.width < tw - 0.01:
+            segs_by_net[s.net_id].append((s, tw))
+
+    if not segs_by_net:
+        return 0, 0, [], [], {'widened_mm': 0.0, 'full_mm': 0.0, 'nets': 0}
+
+    # Widest-target nets first so power trunks reclaim space before narrower neighbors
+    net_order = sorted(
+        segs_by_net.keys(),
+        key=lambda nid: (-max(tw for _, tw in segs_by_net[nid]), nid),
+    )
+
+    _SAFETY_MARGIN = 0.01  # +0.005mm per side against DRC quantization noise
+
+    def _width_ladder(cur_w, target_w):
+        ladder = [round(target_w, 4)]
+        span = target_w - cur_w
+        if span > 0.12:
+            for frac in (0.67, 0.33):
+                mid = round(cur_w + frac * span, 2)
+                if cur_w + 0.02 < mid < target_w - 0.02 and mid not in ladder:
+                    ladder.append(mid)
+        return ladder
+
+    def _clears_w(x1, y1, x2, y2, layer, net_id, w):
+        return clears(x1, y1, x2, y2, layer, net_id, w + _SAFETY_MARGIN)
+
+    segs_widened = 0
+    nets_widened = 0
+    widened_mm = 0.0
+    full_mm = 0.0
+    orig_to_remove: List[Segment] = []
+    added_all: List[Segment] = []
+    # Map old segment id -> replacement list (for split segments) or None (in-place)
+    split_replacements = {}
+
+    for net_id in net_order:
+        items = segs_by_net[net_id]
+        net_changed = False
+        net_split_map = {}
+
+        for seg, target_w in items:
+            cur_w = seg.width
+            L = math.hypot(seg.end_x - seg.start_x, seg.end_y - seg.start_y)
+            if L < 1e-5:
+                continue
+
+            # Fast path 1: whole segment clears at full target width!
+            if _clears_w(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                         seg.layer, net_id, target_w):
+                if id(seg) in routed_seg_ids or not results:
+                    seg.width = target_w
+                else:
+                    # Input segment when not keep_input_copper: replace cleanly
+                    ns = Segment(start_x=seg.start_x, start_y=seg.start_y,
+                                 end_x=seg.end_x, end_y=seg.end_y,
+                                 width=target_w, layer=seg.layer, net_id=net_id)
+                    net_split_map[id(seg)] = (seg, [ns])
+                segs_widened += 1
+                widened_mm += L
+                full_mm += L
+                net_changed = True
+                continue
+
+            # Piecewise widening along 0.5mm chunks
+            ladder = _width_ladder(cur_w, target_w)
+            n_pcs = max(1, int(math.ceil(L / piece_mm)))
+            if n_pcs == 1:
+                # Short segment: try intermediate stepped widths whole
+                best_w = cur_w
+                for w_try in ladder[1:]:
+                    if _clears_w(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
+                                 seg.layer, net_id, w_try):
+                        best_w = w_try
+                        break
+                if best_w > cur_w + 0.01:
+                    if id(seg) in routed_seg_ids or not results:
+                        seg.width = best_w
+                    else:
+                        ns = Segment(start_x=seg.start_x, start_y=seg.start_y,
+                                     end_x=seg.end_x, end_y=seg.end_y,
+                                     width=best_w, layer=seg.layer, net_id=net_id)
+                        net_split_map[id(seg)] = (seg, [ns])
+                    segs_widened += 1
+                    widened_mm += L
+                    net_changed = True
+                continue
+
+            dx = (seg.end_x - seg.start_x) / n_pcs
+            dy = (seg.end_y - seg.start_y) / n_pcs
+            pts = [(seg.start_x + dx * k, seg.start_y + dy * k) for k in range(n_pcs)]
+            pts.append((seg.end_x, seg.end_y))
+            pc_widths = []
+            for k in range(n_pcs):
+                x0, y0 = pts[k]
+                x1, y1 = pts[k + 1]
+                chosen_w = cur_w
+                for w_try in ladder:
+                    if _clears_w(x0, y0, x1, y1, seg.layer, net_id, w_try):
+                        chosen_w = w_try
+                        break
+                pc_widths.append(chosen_w)
+
+            if not any(w > cur_w + 0.01 for w in pc_widths):
+                continue
+
+            # Merge consecutive equal-width runs
+            merged = []
+            i = 0
+            while i < n_pcs:
+                j = i
+                while j < n_pcs and abs(pc_widths[j] - pc_widths[i]) < 1e-6:
+                    j += 1
+                run_w = pc_widths[i]
+                run_seg = Segment(start_x=pts[i][0], start_y=pts[i][1],
+                                  end_x=pts[j][0], end_y=pts[j][1],
+                                  width=run_w, layer=seg.layer, net_id=net_id)
+                merged.append(run_seg)
+                run_len = math.hypot(pts[j][0] - pts[i][0], pts[j][1] - pts[i][1])
+                if run_w > cur_w + 0.01:
+                    widened_mm += run_len
+                    if run_w >= target_w - 0.01:
+                        full_mm += run_len
+                i = j
+
+            if len(merged) == 1 and (id(seg) in routed_seg_ids or not results):
+                seg.width = merged[0].width
+            else:
+                net_split_map[id(seg)] = (seg, merged)
+            segs_widened += 1
+            net_changed = True
+
+        if net_changed:
+            nets_widened += 1
+            if net_split_map:
+                new_pcb_segs = []
+                for s in pcb_data.segments:
+                    entry = net_split_map.get(id(s))
+                    if entry is not None:
+                        orig_s, repl_list = entry
+                        new_pcb_segs.extend(repl_list)
+                        if id(orig_s) in routed_seg_ids:
+                            split_replacements[id(orig_s)] = repl_list
+                        else:
+                            orig_to_remove.append(orig_s)
+                            added_all.extend(repl_list)
+                    else:
+                        new_pcb_segs.append(s)
+                pcb_data.segments = new_pcb_segs
+            # Invalidate foreign-segment cache immediately after each net!
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            bump_copper_epoch(pcb_data)
+
+    # Sync results write-lists for split routed segments & added input replacements
+    if split_replacements or added_all:
+        for r in (results or ()):
+            ns = r.get('new_segments')
+            if ns and split_replacements:
+                out_ns = []
+                changed_r = False
+                for s in ns:
+                    repl = split_replacements.get(id(s))
+                    if repl is not None:
+                        out_ns.extend(repl)
+                        changed_r = True
+                    else:
+                        out_ns.append(s)
+                if changed_r:
+                    r['new_segments'] = out_ns
+        if added_all:
+            _target = next((r for r in (results or ()) if r.get('new_segments') is not None), None)
+            if _target is not None:
+                _target.setdefault('new_segments', []).extend(added_all)
+
+    stats = {
+        'widened_mm': round(widened_mm, 2),
+        'full_mm': round(full_mm, 2),
+        'nets': nets_widened,
+    }
+    return segs_widened, nets_widened, orig_to_remove, added_all, stats
 
 
 def smooth_octolinear_chains(results, pcb_data: PCBData, scope_net_ids=None,
