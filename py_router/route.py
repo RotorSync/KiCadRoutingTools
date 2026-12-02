@@ -3890,6 +3890,15 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             state, _esc_scope, net_clearances=net_clearances,
             progress_callback=progress_callback, cancel_check=cancel_check)
 
+    # Post-route high-via net rip-and-polish (R2-3): on the settled board,
+    # tries bounded single-net rip-and-reroute on top high-via nets with
+    # elevated via_cost and relaxed direction_preference_cost.
+    from net_rescue import polish_high_via_nets
+    via_polish_summary = None if _ckpt_stop else \
+        polish_high_via_nets(
+            state, single_ended_nets, net_clearances=net_clearances,
+            progress_callback=progress_callback, cancel_check=cancel_check)
+
     # Main-pass pre-existing rips (0805): pull every RIPPED pre-existing net
     # into the stale-strip scope -- a rerouted victim's ORIGINAL input copper
     # must not ship next to its reroute (#220/#300 class) -- and report each

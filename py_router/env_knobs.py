@@ -174,6 +174,11 @@ def refresh() -> None:
     # proximity cost beneath still-unrouted SMD pads of pending rescue nets so
     # earlier rescued nets step aside instead of sealing neighbor pins.
     g['RESCUE_PAD_SHADOW'] = _s('KICAD_RESCUE_PAD_SHADOW', '1') != '0'
+    # Post-route high-via net rip-and-polish (R2-3): on the settled board,
+    # attempts bounded single-net rip-and-reroute on top high-via nets with
+    # elevated via_cost and relaxed direction_preference_cost, committing
+    # strictly iff vias (or 2L plane-layer copper) strictly drop with 0 new DRC.
+    g['VIA_POLISH'] = _s('KICAD_VIA_POLISH', '1') != '0'
     # PR #535's idea as a #189 escalation rung: when the in-pad unblock via
     # fails (or #581 forbids via-in-pad), search this radius (mm) around the
     # boxed pad for the first spot where a through-via is legal on every

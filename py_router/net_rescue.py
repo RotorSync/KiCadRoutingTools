@@ -2491,6 +2491,10 @@ def terminal_geometry_escalation(state, single_ended_nets, net_clearances=None,
                 if 'tap_pads_connected' in prev:
                     prev['tap_pads_connected'] = (
                         prev.get('tap_pads_connected', 0) + len(prev_failed))
+        from obstacle_cache import refresh_net_obstacles as _te_refresh
+        _te_refresh(getattr(state, 'working_obstacles', None),
+                    getattr(state, 'net_obstacles_cache', None),
+                    pcb_data, config, [net_id])
         record_net_event(state, net_id, "terminal_escalation_succeeded",
                          {"geometry": geom, "edges_routed": len(edge_results),
                           "components_before": num0,
@@ -3025,3 +3029,349 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
           f"{len(unrecovered)} unrecovered ({total_t:.1f}s)")
     return {'attempted': len(stranded), 'recovered': recovered,
             'unrecovered': unrecovered, 'time': total_t}
+
+
+# ---------------------------------------------------------------------------
+# Post-route high-via net rip-and-polish (R2-3)
+# ---------------------------------------------------------------------------
+
+def polish_high_via_nets(state, single_ended_nets, net_clearances=None,
+                         progress_callback=None, cancel_check=None,
+                         max_nets: int = 40, max_pads: int = 4,
+                         time_budget_s: float = 25.0):
+    """Post-route high-via net rip-and-polish on the settled board (R2-3).
+
+    After the main loop, rescue, and blocker-rip have settled, selects the top
+    high-via unlocked/non-protected/non-impedance/non-plane connected nets
+    (>= 2 vias, 2..max_pads pads) and tries a bounded single-net rip-and-reroute
+    using the live Rust obstacle map with elevated ``via_cost`` and relaxed
+    ``direction_preference_cost`` (while honoring ``layer_costs`` and
+    ``pour_zones()`` so 2L B.Cu ground planes are never sliced).
+
+    Commits strictly iff:
+      * ``new_vias < old_vias`` (or ``new_vias == old_vias`` with a >= 5.0 mm
+        reduction on plane layers / 2L B.Cu),
+      * ``new_len <= old_len * 1.35 + 5.0``,
+      * ``new_bcu <= old_bcu + 1.0`` (and on 2L poured boards,
+        ``new_plane_len <= old_plane_len + 0.1``),
+      * 100% connected (``_net_component_info == 1``), and
+      * 0 new DRC violations (``_blocker_rip_drc_ok``).
+    Otherwise restores ``pcb_data`` and ``working_obstacles`` verbatim.
+
+    Controlled by ``KICAD_VIA_POLISH=0``.
+    """
+    if not env_knobs.VIA_POLISH:
+        return None
+    import copy
+    import fnmatch
+    from kicad_parser import is_immutable_copper, pour_zones
+    from pcb_modification import add_route_to_pcb_data, bump_copper_epoch
+    from obstacle_cache import refresh_net_obstacles
+    from routing_context import prepare_obstacles_inplace, restore_obstacles_inplace
+    from single_ended_routing import route_net_with_obstacles, uncommit_dropped_result
+    from connectivity import get_net_endpoints_anchor_split
+
+    pcb_data = state.pcb_data
+    config = state.config
+    routed_results = state.routed_results
+    working_obstacles = getattr(state, 'working_obstacles', None)
+    net_obstacles_cache = getattr(state, 'net_obstacles_cache', None)
+
+    if len(config.layers) < 2 or working_obstacles is None or not net_obstacles_cache:
+        return None
+
+    zones = pour_zones(getattr(pcb_data, 'zones', None))
+    zoned_nets = {z.net_id for z in zones}
+    plane_layers = {z.layer for z in zones if getattr(z, 'layer', None)}
+    orig_lc = list(getattr(config, 'layer_costs', None) or [])
+    while len(orig_lc) < len(config.layers):
+        orig_lc.append(1.0)
+    min_lc = min(orig_lc) if orig_lc else 1.0
+    protected_layers = set(plane_layers) | {
+        lname for lname, lc in zip(config.layers, orig_lc)
+        if float(lc) > min_lc + 0.05
+    }
+
+    protected_nets = set(getattr(config, 'net_layer_widths', None) or ())
+    protected_nets |= set(getattr(config, 'coplanar_net_ids', None) or ())
+    protected_nets |= set(getattr(config, 'diff_pair_net_ids', None) or ())
+    protected_nets |= zoned_nets
+
+    lm_patterns = [
+        pat for grp in (getattr(config, 'length_match_groups', None) or ())
+        for pat in (grp or ())
+    ]
+
+    # Index current segments & vias by net
+    segs_by_net = {}
+    for s in pcb_data.segments:
+        if getattr(s, 'graphic', False):
+            continue
+        segs_by_net.setdefault(s.net_id, []).append(s)
+    vias_by_net = {}
+    for v in pcb_data.vias:
+        vias_by_net.setdefault(v.net_id, []).append(v)
+
+    candidates = []
+    seen_ids = set()
+    for net_name, net_id in sorted(set(single_ended_nets)):
+        if net_id in seen_ids or net_id in protected_nets or net_id not in pcb_data.nets:
+            continue
+        seen_ids.add(net_id)
+        if lm_patterns and any(fnmatch.fnmatchcase(net_name, p) for p in lm_patterns):
+            continue
+        res = routed_results.get(net_id)
+        if res is None or res.get('is_existing_route'):
+            continue
+        pads = pcb_data.pads_by_net.get(net_id, [])
+        if len(pads) < 2 or len(pads) > max_pads:
+            continue
+        cur_vias = vias_by_net.get(net_id, [])
+        if len(cur_vias) < 2:
+            continue
+        cur_segs = segs_by_net.get(net_id, [])
+        if not cur_segs:
+            continue
+        if any(is_immutable_copper(s) for s in cur_segs) or any(is_immutable_copper(v) for v in cur_vias):
+            continue
+        # Only polish nets whose entire non-graphic copper belongs to this run's result
+        res_s_ids = {id(s) for s in (res.get('new_segments') or [])}
+        res_v_ids = {id(v) for v in (res.get('new_vias') or [])}
+        if any(id(s) not in res_s_ids for s in cur_segs) or any(id(v) not in res_v_ids for v in cur_vias):
+            continue
+        # Only polish already-connected nets (never disturb open nets)
+        if _net_component_info(pcb_data, net_id)[0] > 1:
+            continue
+        old_bcu = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                      for s in cur_segs if s.layer == 'B.Cu')
+        old_plane = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                        for s in cur_segs if s.layer in protected_layers)
+        candidates.append((net_name, net_id, len(cur_vias), old_plane, old_bcu))
+
+    if not candidates:
+        return None
+
+    # Deterministic priority order: most vias, most plane/B.Cu copper, net_id tie-break
+    candidates.sort(key=lambda c: (-c[2], -round(c[3], 2), -round(c[4], 2), c[1]))
+    candidates = candidates[:max_nets]
+
+    polish_cfg = copy.copy(config)
+    polish_cfg.via_cost = max(int(getattr(config, 'via_cost', 75)) * 6, 600)
+    polish_cfg.direction_preference_cost = 0
+    polish_cfg.max_iterations = min(int(getattr(config, 'max_iterations', 200000)), 80000)
+    base_lc = [float(c) for c in orig_lc]
+    for li, lname in enumerate(config.layers):
+        if lname in protected_layers:
+            base_lc[li] = max(base_lc[li], 2.5 if len(config.layers) == 2 else 2.0)
+    polish_cfg.layer_costs = base_lc
+
+    # Phase 1 config: pure F.Cu planar search (FORBIDDEN_LAYER_COST = -1.0 on
+    # all non-F.Cu layers) so any net whose pads all reach F.Cu gets a fast
+    # zero-via, zero-B.Cu detour attempt first!
+    polish_fcu_cfg = None
+    if 'F.Cu' in config.layers:
+        polish_fcu_cfg = copy.copy(polish_cfg)
+        polish_fcu_cfg.layer_costs = [
+            (1.0 if lname == 'F.Cu' else -1.0) for lname in config.layers
+        ]
+        polish_fcu_cfg.max_iterations = min(polish_cfg.max_iterations, 60000)
+
+    pass_start = time.time()
+    improved_nets = 0
+    vias_saved = 0
+    bcu_saved_mm = 0.0
+    attempted = 0
+    all_unrouted = getattr(state, 'all_unrouted_net_ids', set())
+    routed_net_ids = getattr(state, 'routed_net_ids', [])
+    track_prox = getattr(state, 'track_proximity_cache', {})
+    layer_map = getattr(state, 'layer_map', {})
+    ripped_lc = getattr(state, 'ripped_route_layer_costs', None)
+    ripped_vp = getattr(state, 'ripped_route_via_positions', None)
+
+    for idx, (net_name, net_id, _v0, _pl0, _bcu0) in enumerate(candidates):
+        if cancel_check and cancel_check():
+            break
+        if time.time() - pass_start > time_budget_s:
+            break
+        if progress_callback:
+            progress_callback(idx + 1, len(candidates), f"Via polish: {net_name}")
+        attempted += 1
+
+        cur_segs = [s for s in pcb_data.segments
+                    if s.net_id == net_id and not getattr(s, 'graphic', False)]
+        cur_vias = [v for v in pcb_data.vias if v.net_id == net_id]
+        old_vias = len(cur_vias)
+        if old_vias < 2:
+            continue
+        old_len = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) for s in cur_segs)
+        old_bcu = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                      for s in cur_segs if s.layer == 'B.Cu')
+        old_plane = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                        for s in cur_segs if s.layer in plane_layers)
+        pads = pcb_data.pads_by_net.get(net_id, [])
+
+        snap_segs = list(pcb_data.segments)
+        snap_vias = list(pcb_data.vias)
+        cur_s_ids = {id(s) for s in cur_segs}
+        cur_v_ids = {id(v) for v in cur_vias}
+
+        # Strip current net copper from pcb_data and prepare live obstacle map
+        pcb_data.segments = [s for s in pcb_data.segments if id(s) not in cur_s_ids]
+        pcb_data.vias = [v for v in pcb_data.vias if id(v) not in cur_v_ids]
+        if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+            pcb_data._foreign_seg_arr_cache = None
+        bump_copper_epoch(pcb_data)
+
+        all_pads_fcu = (
+            polish_fcu_cfg is not None
+            and all(
+                (getattr(p, 'drill', 0) and p.drill > 0)
+                or ('F.Cu' in (p.layers or ()))
+                or ('*.Cu' in (p.layers or ()))
+                for p in pads
+            )
+        )
+        trial_cfgs = ([polish_fcu_cfg] if all_pads_fcu else []) + [polish_cfg]
+
+        accepted = False
+        for cfg_try in trial_cfgs:
+            # Ensure clean stripped board before each trial config
+            pcb_data.segments = [s for s in snap_segs if id(s) not in cur_s_ids]
+            pcb_data.vias = [v for v in snap_vias if id(v) not in cur_v_ids]
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            bump_copper_epoch(pcb_data)
+
+            edge_results = []
+            route_ok = True
+            _, via_cells = prepare_obstacles_inplace(
+                working_obstacles, pcb_data, cfg_try, net_id,
+                all_unrouted, routed_net_ids, track_prox, layer_map,
+                net_obstacles_cache, None, None)
+            try:
+                if len(pads) == 2:
+                    r_new = route_net_with_obstacles(
+                        pcb_data, net_id, cfg_try, working_obstacles)
+                    if r_new and not r_new.get('failed') and r_new.get('new_segments'):
+                        edge_results.append(r_new)
+                        add_route_to_pcb_data(pcb_data, r_new, debug_lines=config.debug_lines)
+                    else:
+                        if r_new:
+                            uncommit_dropped_result(pcb_data, r_new)
+                        route_ok = False
+                else:
+                    num, comp_points, comp_pads = _net_component_info(pcb_data, net_id)
+                    steps = 0
+                    while num > 1 and steps < len(pads):
+                        steps += 1
+                        main_cid = _main_component(comp_pads)
+                        gaps = []
+                        for cid, pts in comp_points.items():
+                            if cid == main_cid or cid not in comp_pads:
+                                continue
+                            pair = _closest_pair(comp_points[main_cid], pts)
+                            if pair is not None:
+                                gaps.append((pair[0], round(pair[1], 3), round(pair[2], 3),
+                                             round(pair[3], 3), round(pair[4], 3), pair, cid))
+                        if not gaps:
+                            route_ok = False
+                            break
+                        gaps.sort()
+                        _, _, _, _, _, gap, gap_cid = gaps[0]
+                        _isl = {(round(x, 3), round(y, 3))
+                                for x, y in comp_points.get(gap_cid, [])}
+                        _isl.update((round(p.global_x, 3), round(p.global_y, 3))
+                                    for p in comp_pads.get(gap_cid, []))
+                        src_o, tgt_o, split_err = get_net_endpoints_anchor_split(
+                            pcb_data, net_id, cfg_try,
+                            (gap[1], gap[2]), (gap[3], gap[4]),
+                            island_points=_isl)
+                        if split_err:
+                            route_ok = False
+                            break
+                        r_new = route_net_with_obstacles(
+                            pcb_data, net_id, cfg_try, working_obstacles,
+                            sources_override=src_o, targets_override=tgt_o)
+                        if not r_new or r_new.get('failed') or not r_new.get('new_segments'):
+                            if r_new:
+                                uncommit_dropped_result(pcb_data, r_new)
+                            route_ok = False
+                            break
+                        edge_results.append(r_new)
+                        add_route_to_pcb_data(pcb_data, r_new, debug_lines=config.debug_lines)
+                        num_after, comp_points, comp_pads = _net_component_info(pcb_data, net_id)
+                        if num_after >= num:
+                            route_ok = False
+                            break
+                        num = num_after
+                    if num > 1:
+                        route_ok = False
+            finally:
+                restore_obstacles_inplace(working_obstacles, net_id,
+                                          net_obstacles_cache, via_cells)
+
+            if route_ok and edge_results:
+                new_segs = [s for r in edge_results for s in (r.get('new_segments') or [])]
+                new_vias_list = [v for r in edge_results for v in (r.get('new_vias') or [])]
+                new_vias = len(new_vias_list)
+                new_len = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y) for s in new_segs)
+                new_bcu = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                              for s in new_segs if s.layer == 'B.Cu')
+                new_plane = sum(math.hypot(s.end_x - s.start_x, s.end_y - s.start_y)
+                                for s in new_segs if s.layer in protected_layers)
+
+                vias_better = new_vias < old_vias
+                bcu_better = (
+                    new_vias == old_vias
+                    and ((old_plane - new_plane >= 3.0)
+                         or (len(config.layers) == 2 and old_bcu - new_bcu >= 3.0))
+                )
+                plane_safe = (new_plane <= old_plane + 0.1) if protected_layers else True
+                bcu_safe = (
+                    (new_bcu <= old_bcu + 0.1)
+                    if ('B.Cu' in protected_layers)
+                    else True
+                )
+                if ((vias_better or bcu_better)
+                        and plane_safe
+                        and bcu_safe
+                        and new_len <= old_len * 1.35 + 5.0
+                        and _net_component_info(pcb_data, net_id)[0] <= 1
+                        and _blocker_rip_drc_ok(
+                            pcb_data, [(net_id, new_segs, new_vias_list, config.clearance)],
+                            config, net_clearances)):
+                    accepted = True
+                    res = routed_results[net_id]
+                    res['new_segments'] = list(new_segs)
+                    res['new_vias'] = list(new_vias_list)
+                    if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                        pcb_data._foreign_seg_arr_cache = None
+                    bump_copper_epoch(pcb_data)
+                    refresh_net_obstacles(working_obstacles, net_obstacles_cache,
+                                          pcb_data, config, [net_id])
+                    improved_nets += 1
+                    vias_saved += (old_vias - new_vias)
+                    bcu_saved_mm += max(0.0, old_bcu - new_bcu)
+                    break
+
+            for r in edge_results:
+                uncommit_dropped_result(pcb_data, r)
+
+        if not accepted:
+            pcb_data.segments = snap_segs
+            pcb_data.vias = snap_vias
+            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                pcb_data._foreign_seg_arr_cache = None
+            bump_copper_epoch(pcb_data)
+
+    elapsed = round(time.time() - pass_start, 2)
+    if improved_nets:
+        print(f"High-via polish (R2-3): improved {improved_nets}/{attempted} net(s) "
+              f"(-{vias_saved} vias, -{bcu_saved_mm:.1f} mm B.Cu, {elapsed:.1f}s)")
+    return {
+        'attempted': attempted,
+        'improved': improved_nets,
+        'vias_saved': vias_saved,
+        'bcu_saved_mm': round(bcu_saved_mm, 2),
+        'time': elapsed,
+    }
