@@ -221,9 +221,14 @@ def _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w,
     return True
 
 
-def _try_rebend(pcb_data, net_id, s, pad):
+def _try_rebend(pcb_data, net_id, s, pad, clears_fn=None, extra_foreign=None):
     """Try to re-bend entry segment s so it enters pad perpendicular to its edge.
-    Returns (removed_seg_list, added_seg_list) or (None, None) if no clean bend."""
+
+    Solves the bend distance ``t`` analytically along the pad face normal
+    ``B = E + t*n`` so ``F -> B`` is strictly octolinear even for arbitrary
+    off-grid pad coordinates (previously a fixed 0.05mm grid with 1e-6 equality
+    missed almost every off-grid pad; #193 #5a).
+    Returns (removed_seg_list, added_seg_list) or None if no clean bend."""
     import math as _m
     # E = endpoint closest to pad center; F = other end
     d_start = _m.hypot(s.start_x - pad.global_x, s.start_y - pad.global_y)
@@ -233,39 +238,88 @@ def _try_rebend(pcb_data, net_id, s, pad):
     else:
         E = (s.end_x, s.end_y); F = (s.start_x, s.start_y)
     ex, ey = E; fx, fy = F
+    seg_len = _m.hypot(fx - ex, fy - ey)
+    if seg_len < 0.05:
+        return None
     w = s.width if s.width > 0 else 0.2
     layer = s.layer
     _, face_normal = _pad_entry_info(pad)
     # face normal unit vector
     ang = _m.radians(face_normal)
     nx = _m.cos(ang); ny = _m.sin(ang)
-    # candidate bend points B = E + t*n ; want F->B octolinear.
-    # For axis-aligned n we solve for diagonal/axis-aligned F->B.
+    # Solve analytically for t where B = E + t*n makes F -> B octolinear:
+    #   dx == 0, dy == 0, dx == dy, or dx == -dy
+    # where dx = (ex + t*nx) - fx = t*nx - ux, dy = (ey + t*ny) - fy = t*ny - uy.
+    ux = fx - ex
+    uy = fy - ey
+    raw_ts = []
+    if abs(nx) > 1e-9:
+        raw_ts.append(ux / nx)
+    if abs(ny) > 1e-9:
+        raw_ts.append(uy / ny)
+    if abs(nx - ny) > 1e-9:
+        raw_ts.append((ux - uy) / (nx - ny))
+    if abs(nx + ny) > 1e-9:
+        raw_ts.append((ux + uy) / (nx + ny))
+
+    t_max = min(max(0.5, seg_len), 2.5)
+    len_cap = seg_len * 1.45 + 0.15
+    proj_f = ux * nx + uy * ny
     candidates = []
-    # t such that |ex+tx*nx-fx| == |ey+ty*ny-fy| (diagonal) or one axis zero
-    for t in (-0.05,-0.1,-0.15,-0.2,-0.25,-0.3,-0.35,-0.4,-0.45,-0.5,
-              0.05,0.1,0.15,0.2,0.25,0.3,0.35,0.4,0.45,0.5):
-        bx = ex + t * nx; by = ey + t * ny
-        dx = bx - fx; dy = by - fy
-        # octolinear: dx==0 or dy==0 or |dx|==|dy|
-        if abs(dx) < 1e-6 or abs(dy) < 1e-6 or abs(abs(dx)-abs(dy)) < 1e-6:
-            candidates.append((t,bx,by))
-        if len(candidates) >= 8:
-            break
-    for (t,bx,by) in candidates:
-        # skip degenerate bend point too close to E or F
-        if _m.hypot(bx-ex,by-ey) < 1e-4 or _m.hypot(bx-fx,by-fy) < 1e-4:
+    seen_t = []
+    for t in raw_ts:
+        if abs(t) < 0.02 or abs(t) > t_max:
             continue
-        # both new segments must clear
-        if not _seg_clears(pcb_data, net_id, fx,fy,bx,by,layer,w,
-                           getattr(pcb_data,'_beautify_clr',0.1),
-                           getattr(pcb_data,'_beautify_nc',None)):
+        if any(abs(t - st) < 1e-5 for st in seen_t):
             continue
-        if not _seg_clears(pcb_data, net_id, bx,by,ex,ey,layer,w,
-                           getattr(pcb_data,'_beautify_clr',0.1),
-                           getattr(pcb_data,'_beautify_nc',None)):
+        seen_t.append(t)
+        bx = ex + t * nx
+        by = ey + t * ny
+        len1 = _m.hypot(bx - fx, by - fy)
+        len2 = _m.hypot(bx - ex, by - ey)
+        if len1 < 0.02 or len2 < 0.02:
             continue
-        # build new segments
+        tot = len1 + len2
+        if tot > len_cap:
+            continue
+        # Verify F->B is octolinear (guards rotated non-axis pads where an
+        # analytical root could still land cleanly)
+        dx = bx - fx
+        dy = by - fy
+        if not (abs(dx) < 1e-5 or abs(dy) < 1e-5 or abs(abs(dx) - abs(dy)) < 1e-5):
+            continue
+        # Prefer bends on the approaching side of E toward F, then shortest path
+        same_side = 0 if (t * proj_f > 0.0) else 1
+        candidates.append((same_side, tot, abs(t), bx, by))
+
+    candidates.sort(key=lambda c: (c[0], c[1], c[2]))
+    clr = getattr(pcb_data, '_beautify_clr', 0.1)
+    nc = getattr(pcb_data, '_beautify_nc', None)
+
+    def _clear_seg(x1, y1, x2, y2):
+        if clears_fn is not None:
+            if not clears_fn(x1, y1, x2, y2, layer, net_id, w):
+                return False
+        else:
+            if not _seg_clears(pcb_data, net_id, x1, y1, x2, y2, layer, w, clr, nc):
+                return False
+        if extra_foreign:
+            from pcb_modification import _seg_seg_min_dist
+            eff = max(clr, nc.get(net_id, clr)) if nc else clr
+            for osg in extra_foreign.get(layer, ()):
+                if osg.net_id == net_id:
+                    continue
+                req = max(eff, nc.get(osg.net_id, clr) if nc else clr) + (w + osg.width) / 2.0
+                if _seg_seg_min_dist(x1, y1, x2, y2,
+                                     osg.start_x, osg.start_y, osg.end_x, osg.end_y) < req - 1e-4:
+                    return False
+        return True
+
+    for (_side, _tot, _at, bx, by) in candidates:
+        if not _clear_seg(fx, fy, bx, by):
+            continue
+        if not _clear_seg(bx, by, ex, ey):
+            continue
         seg1 = Segment(start_x=fx, start_y=fy, end_x=bx, end_y=by,
                        width=w, layer=layer, net_id=net_id)
         seg2 = Segment(start_x=bx, start_y=by, end_x=ex, end_y=ey,
@@ -275,18 +329,25 @@ def _try_rebend(pcb_data, net_id, s, pad):
 
 
 def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
-                       skip_net_ids=None):
+                       skip_net_ids=None, readonly_seg_ids=None):
     """PASS B -- normalize acute/odd-angle pad entries by re-bending the last
     segment so the entry is near-perpendicular to the pad edge (or along its
     major axis), only when the new geometry passes the exact clearance kernels.
     Returns (removed_segments, added_segments)."""
     import math as _m
-    from check_connected import check_net_connectivity
-    clr = getattr(config,'clearance',0.1) if config else 0.1
+    from kicad_parser import is_immutable_copper
+    from pcb_modification import _make_exact_segment_clearance_checker
+    clr = getattr(config, 'clearance', 0.1) if config else 0.1
+    nc = (getattr(config, 'net_clearances', None) or None) if config else None
+    bec = (getattr(config, 'board_edge_clearance', 0.0) or 0.0) if config else 0.0
     pcb_data._beautify_clr = clr
     # #436: the per-net netclass map, so a re-bend is graded at the PAIRWISE
     # clearance (max of the two nets' classes), not the global one.
-    pcb_data._beautify_nc = (getattr(config, 'net_clearances', None) or None) if config else None
+    pcb_data._beautify_nc = nc
+    clears_fn = _make_exact_segment_clearance_checker(
+        pcb_data, clearance=clr, net_clearances=nc,
+        board_edge_clearance=bec, config=config)
+    extra_foreign = defaultdict(list)
     removed = []
     added = []
     nets_changed = set()
@@ -296,17 +357,20 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
         pads = pcb_data.pads_by_net.get(nid, [])
         segs = [s for s in pcb_data.segments if s.net_id == nid]
         if not segs: continue
-        vias = [v for v in pcb_data.vias if v.net_id == nid]
-        zones = [z for z in pcb_data.zones if z.net_id == nid]
         for pad in pads:
             shape = getattr(pad,'shape','')
             if shape == 'circle': continue
             # find entry segment (endpoint closest to pad center)
             best=None; best_d=1e9
             for s in segs:
+                if getattr(s, 'graphic', False) or is_immutable_copper(s):
+                    continue
+                if readonly_seg_ids and id(s) in readonly_seg_ids:
+                    continue
                 for (px,py) in ((s.start_x,s.start_y),(s.end_x,s.end_y)):
                     d=_m.hypot(px-pad.global_x,py-pad.global_y)
                     if d<best_d: best_d=d; best=s
+            if best is None: continue
             # only consider pads where a trace actually enters (within reach)
             reach = max(getattr(pad,'size_x',0),getattr(pad,'size_y',0))*1.5 + 0.5
             if best_d > reach: continue
@@ -321,7 +385,8 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
             _,face_normal=_pad_entry_info(pad)
             d=_angle_between(entry_dir%180.0,(face_normal)%180.0)
             if d<=30: continue  # already good
-            res=_try_rebend(pcb_data,nid,best,pad)
+            res=_try_rebend(pcb_data,nid,best,pad,
+                            clears_fn=clears_fn, extra_foreign=extra_foreign)
             if res is None: continue
             r_segs,a_segs=res
             # Connectivity is preserved BY CONSTRUCTION: the re-bend replaces
@@ -329,6 +394,8 @@ def beautify_pad_entry(pcb_data, config=None, scope_net_ids=None,
             # to exactly what they were attached to before. No connectivity gate
             # needed (and it would dominate runtime on dense boards).
             removed.extend(r_segs); added.extend(a_segs)
+            for asg in a_segs:
+                extra_foreign[asg.layer].append(asg)
             nets_changed.add(nid)
             # update segs list so subsequent pads on this net see new copper
             r_ids={id(x) for x in r_segs}

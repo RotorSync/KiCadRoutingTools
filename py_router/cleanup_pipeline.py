@@ -627,10 +627,15 @@ def run_post_route_cleanup(results, pcb_data, scope_net_ids, config, *,
         # at a pad (endpoint-preserving, exact-clearance-gated), which is a
         # safe cosmetic change even on a pair leg.
         _skip = _smooth_skip_net_ids(pcb_data)
+        _routed_ids_b = ({id(s) for r in results for s in (r.get('new_segments') or [])}
+                         if keep_input_copper else None)
+        _readonly_b = ({id(s) for s in pcb_data.segments if id(s) not in _routed_ids_b}
+                       if _routed_ids_b is not None else None)
         _b_removed, _ = beautify_stub_cleanup(
             pcb_data, scope_net_ids=_sub_scope, skip_net_ids=_skip)
         _b2a, _b2b = beautify_pad_entry(
-            pcb_data, config=config, scope_net_ids=_sub_scope)
+            pcb_data, config=config, scope_net_ids=_sub_scope,
+            readonly_seg_ids=_readonly_b)
         # Pass 2b sub-passes 1 + 3: jog consolidation then pad-entry redo.
         # Both are conservative (exact-clearance-gated incl keepout/edge,
         # same-net-overlap-guarded, per-net connectivity-gated) and skip
