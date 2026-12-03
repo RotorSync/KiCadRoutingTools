@@ -1639,10 +1639,17 @@ def _dynamic_iterations(config: 'GridRouteConfig') -> Tuple[int, dict]:
     at all.
     With the knob OFF no kwarg is passed, so such runs are byte-identical to the
     pre-#529 caps and predate-0.19.2 grid_router binaries keep working."""
-    if not env_knobs.DYNAMIC_ITERATIONS or config.max_iterations <= 10_000:
+    if (not env_knobs.DYNAMIC_ITERATIONS
+            or not getattr(config, 'allow_dynamic_iterations', True)
+            or config.max_iterations <= 10_000):
         return config.max_iterations, {}
     base = min(config.max_iterations, env_knobs.DYNAMIC_ITERATIONS_CLAMP)
-    kwargs = {'max_iterations_ceiling': env_knobs.DYNAMIC_ITERATIONS_CEILING}
+    cfg_ceil = int(getattr(config, 'dynamic_iter_ceiling', 0) or 0)
+    ceiling = (min(env_knobs.DYNAMIC_ITERATIONS_CEILING, cfg_ceil)
+               if cfg_ceil > 0 else env_knobs.DYNAMIC_ITERATIONS_CEILING)
+    if ceiling <= base:
+        return base, {}
+    kwargs = {'max_iterations_ceiling': ceiling}
     # Quantum/grace dials (#529 A/B): only pass when non-default (they
     # postdate the ceiling kwarg; older binaries lack them).
     cells = env_knobs.DYNAMIC_ITERATIONS_QUANTUM_CELLS

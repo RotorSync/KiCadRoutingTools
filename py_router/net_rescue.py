@@ -751,13 +751,15 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id):
     # human-obvious path needs ~1.4M cumulative iterations at 0.025 --
     # found instantly once uncapped; 'no route' at 200k for years of runs).
     max_iters = max(config.max_iterations, defaults.RESCUE_MAX_ITERATIONS)
+    _rescue_ceil = min(env_knobs.DYNAMIC_ITERATIONS_CEILING, int(max_iters * 1.5))
     copper_layers = list(getattr(pcb_data.board_info, 'copper_layers', None) or config.layers)
     rungs = []
     # Rung 0: nominal geometry at the finer grid only. Skipped when the run
     # already routes at (or below) the rescue grid - identical to what failed.
     if fine_grid < config.grid_step - 1e-9:
         rungs.append(replace(config, grid_step=fine_grid,
-                             max_iterations=max_iters))
+                             max_iterations=max_iters,
+                             dynamic_iter_ceiling=_rescue_ceil))
 
     from fab_tiers import may_narrow
     fab_clear, fab_track = fab_floor_clearance_track(pcb_data)
@@ -806,7 +808,8 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id):
         rungs.append(replace(config, grid_step=fine_grid, clearance=clearance,
                              track_width=rescue_track, layer_widths={},
                              power_net_widths=power_widths,
-                             max_iterations=max_iters))
+                             max_iterations=max_iters,
+                             dynamic_iter_ceiling=_rescue_ceil))
 
     # R2-4: prune mathematically-impossible clearance rungs where a bare SMD
     # pad of `net_id` is flanked by static foreign pads tighter than the rung's
@@ -858,7 +861,8 @@ def _rescue_rungs(config, fine_grid, pcb_data, net_id):
                                     track_width=rescue_track, layer_widths={},
                                     power_net_widths=power_widths,
                                     via_size=v_dia, via_drill=v_drill,
-                                    max_iterations=max_iters))
+                                    max_iterations=max_iters,
+                                    dynamic_iter_ceiling=_rescue_ceil))
     return [_bound_rung_margin(r, net_id, config.grid_step) for r in rungs]
 
 
@@ -2257,7 +2261,8 @@ def _escalation_ladder(config, pcb_data, net_id):
                      net_track_widths=net_track_widths,
                      coplanar_net_ids=coplanar_ids,
                      bga_exclusion_zones=[],
-                     max_iterations=max_iters)
+                     max_iterations=max_iters,
+                     allow_dynamic_iterations=False)
         if m:
             rungs.append(_via_step_down(config, net_id, via_size=v_dia,
                                         via_drill=v_drill, **_rung))
@@ -3168,6 +3173,7 @@ def polish_high_via_nets(state, single_ended_nets, net_clearances=None,
     polish_cfg.via_cost = max(int(getattr(config, 'via_cost', 75)) * 6, 600)
     polish_cfg.direction_preference_cost = 0
     polish_cfg.max_iterations = min(int(getattr(config, 'max_iterations', 200000)), 80000)
+    polish_cfg.allow_dynamic_iterations = False
     base_lc = [float(c) for c in orig_lc]
     for li, lname in enumerate(config.layers):
         if lname in protected_layers:

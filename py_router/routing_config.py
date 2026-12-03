@@ -123,6 +123,8 @@ class GridRouteConfig:
     via_cost: int = 75  # grid steps equivalent penalty for via (#586: 50 -> 75)
     layers: List[str] = field(default_factory=lambda: ['F.Cu', 'B.Cu'])
     max_iterations: int = 200000
+    allow_dynamic_iterations: bool = True  # Permit #529 dynamic iteration extensions beyond max_iterations
+    dynamic_iter_ceiling: int = 0          # Optional upper cap for #529 extensions (0 = global ceiling)
     max_probe_iterations: int = 5000  # Quick probe per direction to detect stuck routes
     heuristic_weight: float = 2.3  # (#586: 1.9 -> 2.3, corpus dose-response peak)
     # #589 rough-pass probe marker: the result is a HINT (predicted path),

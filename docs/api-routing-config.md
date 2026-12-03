@@ -47,6 +47,8 @@ automatically at other grid steps (see [cost scaling](#cost-scaling)).
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `max_iterations` | `200000` | A* iteration cap per attempt |
+| `allow_dynamic_iterations` | `True` | Permit #529 dynamic iteration extensions beyond `max_iterations`; engine-set `False` in bounded polish/escalation passes |
+| `dynamic_iter_ceiling` | `0` | Optional upper cap on #529 dynamic iteration extensions (`0` = use global ceiling); bounds rescue escalations proportionally |
 | `max_probe_iterations` | `5000` | Quick probe per direction to detect blocked routes early |
 | `heuristic_weight` | `2.3` | A* greediness (>1 = faster, possibly non-optimal paths); 1.9 -> 2.3 from the #586 corpus dose-response (peak at 2.3, both neighbors worse) |
 | `via_cost` | `75` | Via penalty, in grid steps at the reference grid; 50 -> 75 from the #586 corpus (DRC -13, composes with heuristic 2.3) |
