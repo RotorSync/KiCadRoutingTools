@@ -132,7 +132,7 @@ def _leg_clear(pcb_data: "PCBData", pts: List[Tuple[float, float]],
             return config.pair_clearance(net_id, other_net, layer, kind=kind,
                                          base=clearance)
     for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
-        for fp in fps_map.values():
+        for fp in pcb_data.footprints.values():
             for p in fp.pads:
                 if p.net_id == net_id:
                     continue
@@ -656,7 +656,7 @@ def _static_pad_escape_clearance_bound(pcb_data, net_id, track_w, via_size, copp
     if cache is None:
         cell = 2.0
         by_layer = {}
-        for fp in pcb_data.footprints.values():
+        for fp in fps_map.values():
             for p in fp.pads:
                 if getattr(p, 'pad_type', '') == 'np_thru_hole':
                     continue
