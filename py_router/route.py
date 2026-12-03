@@ -3771,6 +3771,10 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
             dropped = (len(saved.get('new_segments') or []) - len(keep_segs)
                        + len(saved.get('new_vias') or []) - len(keep_vias))
             pruned = dict(saved)
+            # R3-2: pruned partial restore replaces a stripped pre-existing net
+            # (#220), so it MUST be emitted by the writer (never skipped as
+            # is_existing_route, which silently dropped restored + rescued copper!).
+            pruned.pop('is_existing_route', None)
             pruned['new_segments'] = keep_segs
             pruned['new_vias'] = keep_vias
             pruned['partial_restore_134'] = True

@@ -6494,6 +6494,8 @@ def simplify_micro_arcs(results, pcb_data: PCBData, scope_net_ids=None,
 
     routed_seg_ids = set()
     for r in (results or ()):
+        if r.get('is_existing_route'):
+            continue
         for s in r.get('new_segments') or []:
             routed_seg_ids.add(id(s))
 
@@ -6716,14 +6718,15 @@ def simplify_micro_arcs(results, pcb_data: PCBData, scope_net_ids=None,
                             orig_objs = [lsegs[idx] for idx in run_segs]
                             for osg in orig_objs:
                                 net_drop_ids.add(id(osg))
-                                if id(osg) not in routed_seg_ids and results:
+                                if id(osg) not in routed_seg_ids and results is not None:
                                     orig_to_remove.append(osg)
                             net_new_segs.extend(repl)
-                            # Anchor replacement list to first routed seg in run (if any)
+                            # Anchor replacement list to first writable routed seg in run (if any);
+                            # otherwise emit into added_all -> dedicated cleanup result entry (R3-2).
                             first_routed = next((id(osg) for osg in orig_objs if id(osg) in routed_seg_ids), None)
                             if first_routed is not None:
                                 net_routed_map[first_routed] = repl
-                            elif results:
+                            elif results is not None:
                                 added_all.extend(repl)
                             total_removed += (len(run_segs) - len(repl))
                             net_changed = True
@@ -6739,9 +6742,11 @@ def simplify_micro_arcs(results, pcb_data: PCBData, scope_net_ids=None,
                 pcb_data._foreign_seg_arr_cache = None
             bump_copper_epoch(pcb_data)
 
-    # Sync results write-lists
+    # Sync writable results write-lists (R3-2: never dump into is_existing_route or drop added_all)
     if removed_seg_ids or added_all:
         for r in (results or ()):
+            if r.get('is_existing_route'):
+                continue
             ns = r.get('new_segments')
             if not ns:
                 continue
@@ -6757,10 +6762,9 @@ def simplify_micro_arcs(results, pcb_data: PCBData, scope_net_ids=None,
                     out_ns.append(s)
             if changed_r:
                 r['new_segments'] = out_ns
-        if added_all:
-            _target = next((r for r in (results or ()) if r.get('new_segments') is not None), None)
-            if _target is not None:
-                _target.setdefault('new_segments', []).extend(added_all)
+        if added_all and results is not None:
+            results.append({'new_segments': list(added_all), 'new_vias': [],
+                            'cleanup': 'simplify_micro_arcs'})
 
     return total_removed, nets_modified, orig_to_remove, added_all
 
@@ -6805,6 +6809,8 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
 
     routed_seg_ids = set()
     for r in (results or ()):
+        if r.get('is_existing_route'):
+            continue
         for s in r.get('new_segments') or []:
             routed_seg_ids.add(id(s))
 
@@ -6937,7 +6943,7 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
             # Fast path 1: whole segment clears at full target width!
             if _clears_w(seg.start_x, seg.start_y, seg.end_x, seg.end_y,
                          seg.layer, net_id, target_w):
-                if id(seg) in routed_seg_ids or not results:
+                if id(seg) in routed_seg_ids or results is None:
                     seg.width = target_w
                 else:
                     # Input segment when not keep_input_copper: replace cleanly
@@ -6985,7 +6991,7 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                         best_w = w_try
                         break
                 if best_w > cur_w + 0.01:
-                    if id(seg) in routed_seg_ids or not results:
+                    if id(seg) in routed_seg_ids or results is None:
                         seg.width = best_w
                     else:
                         ns = Segment(start_x=seg.start_x, start_y=seg.start_y,
@@ -7061,7 +7067,7 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
             if not any_improved:
                 continue
 
-            if len(merged) == 1 and (id(seg) in routed_seg_ids or not results):
+            if len(merged) == 1 and (id(seg) in routed_seg_ids or results is None):
                 seg.width = merged[0].width
             else:
                 net_split_map[id(seg)] = (seg, merged)
@@ -7079,7 +7085,7 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                         new_pcb_segs.extend(repl_list)
                         if id(orig_s) in routed_seg_ids:
                             split_replacements[id(orig_s)] = repl_list
-                        else:
+                        elif results is not None:
                             orig_to_remove.append(orig_s)
                             added_all.extend(repl_list)
                     else:
@@ -7090,9 +7096,11 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                 pcb_data._foreign_seg_arr_cache = None
             bump_copper_epoch(pcb_data)
 
-    # Sync results write-lists for split routed segments & added input replacements
+    # Sync writable results write-lists for split routed segments & added input replacements (R3-2)
     if split_replacements or added_all:
         for r in (results or ()):
+            if r.get('is_existing_route'):
+                continue
             ns = r.get('new_segments')
             if ns and split_replacements:
                 out_ns = []
@@ -7106,10 +7114,9 @@ def restore_wide_net_widths(results, pcb_data: PCBData, scope_net_ids=None,
                         out_ns.append(s)
                 if changed_r:
                     r['new_segments'] = out_ns
-        if added_all:
-            _target = next((r for r in (results or ()) if r.get('new_segments') is not None), None)
-            if _target is not None:
-                _target.setdefault('new_segments', []).extend(added_all)
+        if added_all and results is not None:
+            results.append({'new_segments': list(added_all), 'new_vias': [],
+                            'cleanup': 'restore_wide_net_widths'})
 
     stats = {
         'widened_mm': round(widened_mm, 2),

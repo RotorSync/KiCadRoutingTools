@@ -1239,7 +1239,10 @@ def _fold_into_result(state, prev, merged):
     vias = list(merged['new_vias'])
     prev['new_segments'] = list(prev.get('new_segments') or []) + segs
     prev['new_vias'] = list(prev.get('new_vias') or []) + vias
-    if (segs or vias) and not any(r is prev for r in state.results):
+    if (segs or vias) and (
+        prev.get('is_existing_route')
+        or not any(r is prev for r in state.results)
+    ):
         state.results.append({'net_name': merged.get('net_name'),
                               'net_id': merged['net_id'],
                               'new_segments': segs, 'new_vias': vias,
