@@ -3940,73 +3940,98 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                         _saved_route_colliders as _pe_colliders)
             for _rid in sorted(_pe_ripped_reg):
                 _r_pe = routed_results.get(_rid)
-                if _r_pe is None or _r_pe.get('is_existing_route'):
-                    continue  # zero-copper custody / already-restored classes
+                if _r_pe is not None and _r_pe.get('is_existing_route'):
+                    continue  # already-restored intact original
                 _orig_pe = (getattr(pcb_data, '_rip_saved', None)
                             or {}).get(_rid)
                 if not _orig_pe or not (_orig_pe[0]
                                         or {}).get('is_existing_route'):
                     continue  # original payload not recoverable (re-rip chain)
-                if _pe_connected(_rid):
+                if _r_pe is not None and _pe_connected(_rid):
                     continue  # reroute genuinely landed
                 if _pe_collides(_orig_pe[0], pcb_data, [_rid],
                                 config.clearance, config=config):
-                    # The corridor was taken while this victim was ripped --
-                    # but WHOSE copper took it decides whether that matters.
-                    # Copper belonging to a net that is ITSELF still open is a
-                    # partial reroute connecting nothing, so protecting it
-                    # costs a fully connected restore and buys not one pad.
-                    #
-                    # watchy shipped exactly that cascade: SDA ripped BTN3,
-                    # BTN3 ripped EN, both victims rerouted PARTIAL, and EN's
-                    # intact original was refused because BTN3's worthless
-                    # partial sat in its corridor. Two nets lost to gain one.
-                    # The tap rip-up path has had this accounting since #310
-                    # ("lost N pad(s) to gain M; abandoning tap"); the
-                    # pre-existing path never got it.
-                    #
-                    # Deliberately narrow: EVERY blocker must be a
-                    # pre-existing victim that is still disconnected. One
-                    # connected net holding the corridor and the restore stays
-                    # refused, exactly as before.
-                    _blk = {getattr(_o, 'net_id', None) for _k, _o in
-                            _pe_colliders(_orig_pe[0], pcb_data, [_rid],
-                                          config.clearance, config=config)}
-                    _blk.discard(None)
-                    _blk.discard(_rid)
-                    _worthless = {_b for _b in _blk
-                                  if _b in _pe_ripped_reg
-                                  and not _pe_connected(_b)}
-                    if not _blk or _worthless != _blk:
-                        continue  # a CONNECTED net holds it -- keep partial
-                    for _b in sorted(_worthless):
-                        _, _, _wir_b = _pe_rip(
-                            _b, pcb_data, routed_net_ids, routed_net_paths,
-                            routed_results, state.diff_pair_by_net_id,
-                            remaining_net_ids, results, config,
-                            track_proximity_cache, state.working_obstacles,
-                            state.net_obstacles_cache,
-                            state.ripped_route_layer_costs,
-                            state.ripped_route_via_positions, layer_map)
-                        if _wir_b:
-                            successful -= 1
-                        print(f"  Pre-existing victim "
-                              f"'{_pe_ripped_reg[_rid]}': cleared "
-                              f"'{_pe_ripped_reg.get(_b, _b)}' partial copper "
-                              f"(it connects nothing) to free the corridor")
+                    # Atomic pre-existing rip rollback (R3-5): never leave a
+                    # previously-connected pre-existing victim broken_by_run
+                    # when EVERY collider in its original corridor belongs to a
+                    # net that is ITSELF still disconnected! Small open nets
+                    # (<= 4 pads or pre-existing victims) are ripped whole; on
+                    # large still-open multipoint nets (e.g. +3V3), strip only
+                    # the exact colliding copper pieces if they are unlocked
+                    # this-run copper. Connected nets are NEVER disturbed.
+                    _coll_items = _pe_colliders(_orig_pe[0], pcb_data, [_rid],
+                                                config.clearance, config=config)
+                    _coll_by_net = {}
+                    for _ck, _co in _coll_items:
+                        _cn = getattr(_co, 'net_id', None)
+                        if _cn is not None and _cn != _rid:
+                            _coll_by_net.setdefault(_cn, []).append((_ck, _co))
+                    _blk = set(_coll_by_net.keys())
+                    if not _blk or any(_pe_connected(_b) for _b in _blk):
+                        continue  # a CONNECTED net holds it -- keep intact
+                    from kicad_parser import is_immutable_copper as _pe_imm
+                    from obstacle_cache import refresh_net_obstacles as _pe_refresh
+                    from pcb_modification import bump_copper_epoch as _pe_bump
+                    _can_clear_all = True
+                    for _b, _citems in _coll_by_net.items():
+                        _br = routed_results.get(_b)
+                        if _b not in _pe_ripped_reg and (_br is None or _br.get('is_existing_route')):
+                            _can_clear_all = False
+                            break
+                        if any(_pe_imm(_co) for _ck, _co in _citems):
+                            _can_clear_all = False
+                            break
+                    if not _can_clear_all:
+                        continue
+                    for _b in sorted(_blk):
+                        _b_pads = pcb_data.pads_by_net.get(_b, [])
+                        _b_name = pcb_data.nets[_b].name if _b in pcb_data.nets else str(_b)
+                        if _b in _pe_ripped_reg or len(_b_pads) <= 4:
+                            _, _, _wir_b = _pe_rip(
+                                _b, pcb_data, routed_net_ids, routed_net_paths,
+                                routed_results, state.diff_pair_by_net_id,
+                                remaining_net_ids, results, config,
+                                track_proximity_cache, state.working_obstacles,
+                                state.net_obstacles_cache,
+                                state.ripped_route_layer_costs,
+                                state.ripped_route_via_positions, layer_map)
+                            if _wir_b:
+                                successful -= 1
+                            print(f"  Pre-existing victim "
+                                  f"'{_pe_ripped_reg[_rid]}': rolled back open "
+                                  f"blocker '{_b_name}' to restore original intact")
+                        else:
+                            # Surgical colliding-piece strip on a large open multipoint net
+                            _cs_ids = {id(_co) for _ck, _co in _coll_by_net[_b] if _ck == 'segment'}
+                            _cv_ids = {id(_co) for _ck, _co in _coll_by_net[_b] if _ck == 'via'}
+                            pcb_data.segments = [s for s in pcb_data.segments if id(s) not in _cs_ids]
+                            pcb_data.vias = [v for v in pcb_data.vias if id(v) not in _cv_ids]
+                            _br = routed_results.get(_b)
+                            if _br is not None:
+                                _br['new_segments'] = [s for s in (_br.get('new_segments') or []) if id(s) not in _cs_ids]
+                                _br['new_vias'] = [v for v in (_br.get('new_vias') or []) if id(v) not in _cv_ids]
+                            if hasattr(pcb_data, '_foreign_seg_arr_cache'):
+                                pcb_data._foreign_seg_arr_cache = None
+                            _pe_bump(pcb_data)
+                            _pe_refresh(state.working_obstacles, state.net_obstacles_cache,
+                                        pcb_data, config, [_b])
+                            print(f"  Pre-existing victim "
+                                  f"'{_pe_ripped_reg[_rid]}': stripped {len(_cs_ids)}s/{len(_cv_ids)}v "
+                                  f"colliding copper from open '{_b_name}' to restore original intact")
                     if _pe_collides(_orig_pe[0], pcb_data, [_rid],
                                     config.clearance, config=config):
                         continue  # something else holds it after all
-                _, _, _wir_par = _pe_rip(
-                    _rid, pcb_data, routed_net_ids, routed_net_paths,
-                    routed_results, state.diff_pair_by_net_id,
-                    remaining_net_ids, results, config,
-                    track_proximity_cache, state.working_obstacles,
-                    state.net_obstacles_cache,
-                    state.ripped_route_layer_costs,
-                    state.ripped_route_via_positions, layer_map)
-                if _wir_par:
-                    successful -= 1
+                if _r_pe is not None:
+                    _, _, _wir_par = _pe_rip(
+                        _rid, pcb_data, routed_net_ids, routed_net_paths,
+                        routed_results, state.diff_pair_by_net_id,
+                        remaining_net_ids, results, config,
+                        track_proximity_cache, state.working_obstacles,
+                        state.net_obstacles_cache,
+                        state.ripped_route_layer_costs,
+                        state.ripped_route_via_positions, layer_map)
+                    if _wir_par:
+                        successful -= 1
                 _pe_restore(
                     _rid, _orig_pe[0], list(_orig_pe[1]), _orig_pe[2],
                     pcb_data, routed_net_ids, routed_net_paths,

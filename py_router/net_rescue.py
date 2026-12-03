@@ -2569,8 +2569,10 @@ def _rescue_connect_net(pcb_data, net_id, config, net_clearances,
                 for x, y in comp_points.get(gap_cid, [])}
         _isl.update((round(p.global_x, 3), round(p.global_y, 3))
                     for p in comp_pads.get(gap_cid, []))
+        _rcn_cfg = replace(config, dynamic_iter_ceiling=min(
+            env_knobs.DYNAMIC_ITERATIONS_CEILING, 300_000))
         result, used_cfg = _attempt_edge(
-            pcb_data, net_id, gap, config, net_clearances, island_points=_isl)
+            pcb_data, net_id, gap, _rcn_cfg, net_clearances, island_points=_isl)
         if result is None:
             failed_gaps.add(key)
             continue
@@ -2691,7 +2693,9 @@ def _blocker_rip_drc_ok(pcb_data, touched_items, config, net_clearances):
 def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                             progress_callback=None, cancel_check=None,
                             search_radius: float = 0.95,
-                            local_rip_radius: float = 2.8):
+                            local_rip_radius: float = 2.8,
+                            time_budget_s: float = 25.0,
+                            per_net_budget_s: float = 12.0):
     """Transactional blocker-rip rescue for nets still stranded after
     ``rescue_failed_nets`` and ``terminal_geometry_escalation`` (R2-1).
 
@@ -2753,10 +2757,14 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
     recovered = []
     unrecovered = []
 
+    preexisting_ok = set(getattr(state, 'preexisting_registered', None) or ())
+
     def _collect_rip_slice(b_id, spads):
         """Return (rip_seg_ids, rip_via_ids) for blocker b_id, or None if not rippable."""
         b_res = routed_results.get(b_id)
-        if b_res is None or b_res.get('is_existing_route'):
+        if b_res is None:
+            return None
+        if b_res.get('is_existing_route') and b_id not in preexisting_ok:
             return None
         b_routed_s = {id(s) for s in (b_res.get('new_segments') or [])}
         b_routed_v = {id(v) for v in (b_res.get('new_vias') or [])}
@@ -2818,6 +2826,8 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
 
     for _idx, (net_name, net_id, num0, comp_pads0) in enumerate(stranded):
         if cancel_check and cancel_check():
+            break
+        if time.time() - pass_start > time_budget_s:
             break
         if progress_callback:
             progress_callback(_idx + 1, len(stranded),
@@ -2889,6 +2899,9 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
         for rip_ids in trial_sets:
             if cancel_check and cancel_check():
                 break
+            if (time.time() - net_start > per_net_budget_s
+                    or time.time() - pass_start > time_budget_s):
+                break
             rip_slices = {}
             base_b_nums = {}
             valid_set = True
@@ -2913,11 +2926,13 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                 pcb_data._foreign_seg_arr_cache = None
             bump_copper_epoch(pcb_data)
 
-            # Phase A: rescue the stranded net
+            # Phase A: rescue the stranded net (full connect for 2-part nets;
+            # strict component reduction permitted for >2-part multipoint nets)
             s_edges, s_cfgs, s_num = _rescue_connect_net(
                 pcb_data, net_id, config, net_clearances,
                 cancel_check=cancel_check)
-            if s_num > 1 or not s_edges:
+            _s_improved = (s_num <= 1) if num_now <= 2 else (s_num < num_now)
+            if not _s_improved or not s_edges:
                 pcb_data.segments = snap_segs
                 pcb_data.vias = snap_vias
                 if hasattr(pcb_data, '_foreign_seg_arr_cache'):
@@ -2939,7 +2954,8 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
 
             # Phase C: re-verify stranded net AND all blockers connected + 0 new DRC
             if all_b_ok:
-                if _net_component_info(pcb_data, net_id)[0] > 1:
+                _s_ver = _net_component_info(pcb_data, net_id)[0]
+                if (_s_ver > 1) if num_now <= 2 else (_s_ver >= num_now):
                     all_b_ok = False
                 for bid in rip_ids:
                     if _net_component_info(pcb_data, bid)[0] > base_b_nums[bid]:
@@ -2973,6 +2989,15 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                 rs_ids, rv_ids = rip_slices[bid]
                 b_edges, b_cfgs = b_outcomes[bid]
                 b_res = routed_results[bid]
+                if b_res.get('is_existing_route'):
+                    b_res.pop('is_existing_route', None)
+                    if not any(r is b_res for r in state.results):
+                        state.results.append(b_res)
+                    _pe_reg_map = getattr(pcb_data, '_preexisting_rips', None)
+                    if _pe_reg_map is None:
+                        pcb_data._preexisting_rips = _pe_reg_map = {}
+                    _pe_reg_map.setdefault(
+                        bid, pcb_data.nets[bid].name if bid in pcb_data.nets else str(bid))
                 b_res['new_segments'] = (
                     [s for s in (b_res.get('new_segments') or []) if id(s) not in rs_ids]
                     + [s for r in b_edges for s in r['new_segments']]
@@ -3026,10 +3051,15 @@ def rescue_with_blocker_rip(state, single_ended_nets, net_clearances=None,
                 pcb_data.nets[b].name if b in pcb_data.nets else str(b)
                 for b in rip_ids)
             elapsed = time.time() - net_start
-            print(f"    {GREEN}blocker-rip rescue: {net_name} recovered "
-                  f"(ripped+rerouted [{b_names}], {num_now} -> 1 parts, "
+            _final_parts = _net_component_info(pcb_data, net_id)[0]
+            print(f"    {GREEN}blocker-rip rescue: {net_name} "
+                  f"{'recovered' if _final_parts <= 1 else 'improved'} "
+                  f"(ripped+rerouted [{b_names}], {num_now} -> {_final_parts} parts, "
                   f"{elapsed:.1f}s){RESET}")
-            recovered.append(net_name)
+            if _final_parts <= 1:
+                recovered.append(net_name)
+            else:
+                unrecovered.append(net_name)
             committed = True
             break
 
