@@ -4001,9 +4001,26 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                   f"'{_pe_ripped_reg[_rid]}': rolled back open "
                                   f"blocker '{_b_name}' to restore original intact")
                         else:
-                            # Surgical colliding-piece strip on a large open multipoint net
+                            # Surgical colliding-piece strip on a large open multipoint net:
+                            # strictly transactional -- ONLY keep if stripping those exact pieces
+                            # disconnects ZERO additional pads of `_b`!
                             _cs_ids = {id(_co) for _ck, _co in _coll_by_net[_b] if _ck == 'segment'}
                             _cv_ids = {id(_co) for _ck, _co in _coll_by_net[_b] if _ck == 'via'}
+                            _b_before = _pe_cnc(
+                                _b,
+                                [s for s in pcb_data.segments if s.net_id == _b],
+                                [v for v in pcb_data.vias if v.net_id == _b],
+                                _b_pads,
+                                [z for z in pcb_data.zones if z.net_id == _b])
+                            _b_disc0 = len(_b_before.get('disconnected_pads') or [])
+                            _b_after = _pe_cnc(
+                                _b,
+                                [s for s in pcb_data.segments if s.net_id == _b and id(s) not in _cs_ids],
+                                [v for v in pcb_data.vias if v.net_id == _b and id(v) not in _cv_ids],
+                                _b_pads,
+                                [z for z in pcb_data.zones if z.net_id == _b])
+                            if len(_b_after.get('disconnected_pads') or []) > _b_disc0:
+                                continue  # load-bearing copper of open multipoint net -- do not break it
                             pcb_data.segments = [s for s in pcb_data.segments if id(s) not in _cs_ids]
                             pcb_data.vias = [v for v in pcb_data.vias if id(v) not in _cv_ids]
                             _br = routed_results.get(_b)
@@ -4017,7 +4034,7 @@ def batch_route(input_file: str, output_file: str, net_names: List[str],
                                         pcb_data, config, [_b])
                             print(f"  Pre-existing victim "
                                   f"'{_pe_ripped_reg[_rid]}': stripped {len(_cs_ids)}s/{len(_cv_ids)}v "
-                                  f"colliding copper from open '{_b_name}' to restore original intact")
+                                  f"non-load-bearing colliding copper from open '{_b_name}' to restore original intact")
                     if _pe_collides(_orig_pe[0], pcb_data, [_rid],
                                     config.clearance, config=config):
                         continue  # something else holds it after all
