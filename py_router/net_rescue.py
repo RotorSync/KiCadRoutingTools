@@ -132,7 +132,7 @@ def _leg_clear(pcb_data: "PCBData", pts: List[Tuple[float, float]],
             return config.pair_clearance(net_id, other_net, layer, kind=kind,
                                          base=clearance)
     for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
-        for fp in pcb_data.footprints.values():
+        for fp in fps_map.values():
             for p in fp.pads:
                 if p.net_id == net_id:
                     continue
@@ -641,8 +641,14 @@ def _static_pad_escape_clearance_bound(pcb_data, net_id, track_w, via_size, copp
     from kicad_parser import pad_is_plated_through
     from net_queries import expand_pad_layers
 
-    pads = pcb_data.pads_by_net.get(net_id, [])
+    pads_map = getattr(pcb_data, 'pads_by_net', None)
+    if not pads_map:
+        return None
+    pads = pads_map.get(net_id, [])
     if not pads:
+        return None
+    fps_map = getattr(pcb_data, 'footprints', None)
+    if not fps_map:
         return None
 
     # Build/reuse static per-layer pad spatial buckets (pads don't move during rescue)

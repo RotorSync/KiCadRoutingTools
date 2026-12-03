@@ -115,6 +115,10 @@ ALLOWLIST = {
         'COVERED: the refresh is at the SHARED commit point after both\n         branches, not inside each commit\'s own block',
     'py_router/net_rescue.py:_attempt_net_at_geometry':
         'COVERED: as rescue_failed_nets -- rescue rebuilds its own pristine\n         window maps (copper-epoch keyed) and the shared refresh covers the\n         persistent map',
+    'py_router/net_rescue.py:_rescue_connect_net':
+        'COVERED: transactional helper for rescue_with_blocker_rip -- rescue\n         rebuilds pristine copper-epoch-keyed window maps and the caller\n         refreshes [net_id] + rip_ids via refresh_net_obstacles on commit',
+    'py_router/net_rescue.py:polish_high_via_nets':
+        'COVERED: try/finally restores working_obstacles via\n         restore_obstacles_inplace on every trial and accepted commits call\n         refresh_net_obstacles([net_id]) at the shared commit point below',
 }
 
 #: Commit paths this gate would like to exercise. Reported, not required --
