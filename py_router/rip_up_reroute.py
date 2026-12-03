@@ -516,42 +516,99 @@ def _saved_route_colliders(saved_result: dict, pcb_data: PCBData,
             seen.add(id(obj))
             hits.append((kind, obj))
 
+    # Pre-index foreign segments by layer and build numpy bbox arrays (R3-3)
+    # so each restored item checks only foreign items whose expanded bbox
+    # overlaps it -- ~50x faster with identical hit order and exact distances.
+    import numpy as np
+    max_clr = config.max_pair_clearance(base=clearance) if pairwise else clearance
+
+    o_segs_by_layer = {}
+    for o in o_segs:
+        o_segs_by_layer.setdefault(o.layer, []).append(o)
+    layer_arrs = {}
+    for lyr, llist in o_segs_by_layer.items():
+        ohw = np.array([o.width * 0.5 for o in llist], dtype=np.float64)
+        ox0 = np.array([min(o.start_x, o.end_x) for o in llist], dtype=np.float64) - ohw
+        ox1 = np.array([max(o.start_x, o.end_x) for o in llist], dtype=np.float64) + ohw
+        oy0 = np.array([min(o.start_y, o.end_y) for o in llist], dtype=np.float64) - ohw
+        oy1 = np.array([max(o.start_y, o.end_y) for o in llist], dtype=np.float64) + ohw
+        layer_arrs[lyr] = (llist, ox0, ox1, oy0, oy1)
+
+    if o_vias:
+        ovx = np.array([v.x for v in o_vias], dtype=np.float64)
+        ovy = np.array([v.y for v in o_vias], dtype=np.float64)
+        ovr = np.array([v.size * 0.5 for v in o_vias], dtype=np.float64)
+    else:
+        ovx = ovy = ovr = None
+
+    if o_segs:
+        all_ohw = np.array([o.width * 0.5 for o in o_segs], dtype=np.float64)
+        all_ox0 = np.array([min(o.start_x, o.end_x) for o in o_segs], dtype=np.float64) - all_ohw
+        all_ox1 = np.array([max(o.start_x, o.end_x) for o in o_segs], dtype=np.float64) + all_ohw
+        all_oy0 = np.array([min(o.start_y, o.end_y) for o in o_segs], dtype=np.float64) - all_ohw
+        all_oy1 = np.array([max(o.start_y, o.end_y) for o in o_segs], dtype=np.float64) + all_ohw
+    else:
+        all_ox0 = all_ox1 = all_oy0 = all_oy1 = None
+
     # Restored segments vs other-net segments (same layer) and vias (all layers).
     for s in segs:
         hw = s.width / 2.0
-        for o in o_segs:
-            if o.layer != s.layer:
-                continue
-            thr = hw + o.width / 2.0 + _clr(s.net_id, o, s.layer, 'track')
-            if _seg_seg_dist_sq(s.start_x, s.start_y, s.end_x, s.end_y,
-                                o.start_x, o.start_y, o.end_x, o.end_y) < thr * thr:
-                _hit('segment', o)
-                if first_only:
-                    return hits
-        for v in o_vias:
-            thr = hw + v.size / 2.0 + _clr(s.net_id, v, s.layer, 'layer')
-            if _pt_seg_dist_sq(v.x, v.y, s.start_x, s.start_y,
-                               s.end_x, s.end_y) < thr * thr:
-                _hit('via', v)
-                if first_only:
-                    return hits
+        pad_m = hw + max_clr + 1e-6
+        sx0 = min(s.start_x, s.end_x) - pad_m
+        sx1 = max(s.start_x, s.end_x) + pad_m
+        sy0 = min(s.start_y, s.end_y) - pad_m
+        sy1 = max(s.start_y, s.end_y) + pad_m
+        la = layer_arrs.get(s.layer)
+        if la is not None:
+            llist, ox0, ox1, oy0, oy1 = la
+            cands = np.flatnonzero((ox1 >= sx0) & (ox0 <= sx1) & (oy1 >= sy0) & (oy0 <= sy1))
+            for idx in cands:
+                o = llist[int(idx)]
+                thr = hw + o.width / 2.0 + _clr(s.net_id, o, s.layer, 'track')
+                if _seg_seg_dist_sq(s.start_x, s.start_y, s.end_x, s.end_y,
+                                    o.start_x, o.start_y, o.end_x, o.end_y) < thr * thr:
+                    _hit('segment', o)
+                    if first_only:
+                        return hits
+        if ovx is not None:
+            vcands = np.flatnonzero((ovx + ovr >= sx0) & (ovx - ovr <= sx1)
+                                    & (ovy + ovr >= sy0) & (ovy - ovr <= sy1))
+            for idx in vcands:
+                v = o_vias[int(idx)]
+                thr = hw + v.size / 2.0 + _clr(s.net_id, v, s.layer, 'layer')
+                if _pt_seg_dist_sq(v.x, v.y, s.start_x, s.start_y,
+                                   s.end_x, s.end_y) < thr * thr:
+                    _hit('via', v)
+                    if first_only:
+                        return hits
 
     # Restored vias (span layers) vs other-net vias and segments.
     for vv in vias:
         vr = vv.size / 2.0
-        for v in o_vias:
-            thr = vr + v.size / 2.0 + _clr(vv.net_id, v, None, 'stack')
-            if (vv.x - v.x) ** 2 + (vv.y - v.y) ** 2 < thr * thr:
-                _hit('via', v)
-                if first_only:
-                    return hits
-        for o in o_segs:
-            thr = vr + o.width / 2.0 + _clr(vv.net_id, o, o.layer, 'layer')
-            if _pt_seg_dist_sq(vv.x, vv.y, o.start_x, o.start_y,
-                               o.end_x, o.end_y) < thr * thr:
-                _hit('segment', o)
-                if first_only:
-                    return hits
+        pad_m = vr + max_clr + 1e-6
+        vx0, vx1 = vv.x - pad_m, vv.x + pad_m
+        vy0, vy1 = vv.y - pad_m, vv.y + pad_m
+        if ovx is not None:
+            vcands = np.flatnonzero((ovx + ovr >= vx0) & (ovx - ovr <= vx1)
+                                    & (ovy + ovr >= vy0) & (ovy - ovr <= vy1))
+            for idx in vcands:
+                v = o_vias[int(idx)]
+                thr = vr + v.size / 2.0 + _clr(vv.net_id, v, None, 'stack')
+                if (vv.x - v.x) ** 2 + (vv.y - v.y) ** 2 < thr * thr:
+                    _hit('via', v)
+                    if first_only:
+                        return hits
+        if all_ox0 is not None:
+            scands = np.flatnonzero((all_ox1 >= vx0) & (all_ox0 <= vx1)
+                                    & (all_oy1 >= vy0) & (all_oy0 <= vy1))
+            for idx in scands:
+                o = o_segs[int(idx)]
+                thr = vr + o.width / 2.0 + _clr(vv.net_id, o, o.layer, 'layer')
+                if _pt_seg_dist_sq(vv.x, vv.y, o.start_x, o.start_y,
+                                   o.end_x, o.end_y) < thr * thr:
+                    _hit('segment', o)
+                    if first_only:
+                        return hits
 
     return hits
 

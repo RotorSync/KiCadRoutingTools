@@ -485,6 +485,7 @@ def _foreign_seg_arrays(pcb_data, layer):
     tail = segs[-1] if segs else None
     vtail = vias[-1] if vias else None
     sig = (len(segs), len(vias), id(segs), id(vias),
+           getattr(pcb_data, '_copper_epoch', 0),
            (tail.start_x, tail.start_y, tail.end_x, tail.end_y,
             tail.layer, tail.width, tail.net_id) if tail is not None else None,
            (vtail.x, vtail.y, vtail.size, vtail.net_id) if vtail is not None else None)
