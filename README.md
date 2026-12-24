@@ -1,3 +1,5 @@
+> **Moved to CopperRoute:** Active development has moved to our standalone repository **[RotorSync/CopperRoute](https://github.com/RotorSync/CopperRoute)** (`main` branch). This repository (`RotorSync/KiCadRoutingTools`) is kept online so existing links and scripts continue to work, and remains attributed to upstream **[drandyhaas/KiCadRoutingTools](https://github.com/drandyhaas/KiCadRoutingTools)** (MIT License).
+
 <p align="center">
   <img src="kicad_routing_plugin/icon_512_text.png" alt="KiCadRoutingTools" width="256">
 </p>
